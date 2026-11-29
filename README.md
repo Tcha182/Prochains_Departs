@@ -167,7 +167,7 @@ On a Pi 4 with at least 2 GB of RAM and 9 GB free on the SD card, `pi-system.sh`
 
 ### On the touchscreen
 
-The screen follows Home Assistant's areas: first the rooms, then the radiators of the chosen room (devices without an area are under *Autres*, and a home with a single room opens on its radiators directly). Each radiator has its room temperature, a −/+ target, and a mode button: *Manuel* holds the target you set, *Programme* follows the valve's own schedule, *Arrêt* closes it. Taps are sent as one command once you stop tapping. Left alone for two minutes, the screen returns to the departures.
+The screen follows Home Assistant's areas: first the rooms, then, by tapping a room's name, its radiators one by one (devices without an area are under *Autres*, and a home with a single room opens on its radiators directly). A room's −/+ and mode buttons apply to all its radiators at once (when their targets differ, the range is shown and the first tap brings them together: + to the highest, − to the lowest). Each radiator has its room temperature, a −/+ target, and a mode button: *Manuel* holds the target you set, *Programme* follows the valve's own schedule, *Arrêt* closes it. Taps are sent as one command once you stop tapping. Left alone for two minutes, the screen returns to the departures.
 
 Schedules, automations and anything beyond these three controls are done in Home Assistant's own interface.
 

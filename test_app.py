@@ -4,6 +4,7 @@ Run:  pytest test_app.py -v
 Live: pytest test_app.py -v -m live  (requires network + API key)
 """
 
+import gc
 import json
 import os
 import sys
@@ -19,6 +20,11 @@ from PyQt5.QtWidgets import QApplication
 
 # Singleton QApplication for all tests
 _app = QApplication.instance() or QApplication(sys.argv)
+
+# Tests leave windows behind. Letting the garbage collector destroy them at a
+# random moment, while a later test builds widgets, crashes Qt now and then
+# (access violation on Windows). The process is short-lived: don't collect.
+gc.disable()
 
 from models import (
     Favourite, Departure, LineAtStop, StopOnLine,
@@ -3144,6 +3150,91 @@ class TestHeatingScreen:
         assert card.target_label.text() == "20,0°"
 
 
+class TestRoomCard:
+    def _screen(self, *targets, **kwargs):
+        screen = HeatingScreen()
+        screen.show()
+        radiators = [make_radiator(entity_id=f"climate.s{i}", name=f"Studio {i}",
+                                   room="Studio", target_temp=t, **kwargs)
+                     for i, t in enumerate(targets)]
+        radiators.append(make_radiator(room="Salon"))
+        screen.set_state(ha.OK, radiators)
+        sent = []
+        screen.temperature_requested.connect(lambda e, t: sent.append((e, t)))
+        screen.mode_requested.connect(lambda e, m, t: sent.append((e, m, t)))
+        return screen, screen.room_cards["Studio"], sent
+
+    @staticmethod
+    def _flush(screen):
+        for card in screen.cards.values():
+            for timer in (card._temp_timer, card._mode_timer):
+                if timer.isActive():
+                    timer.stop()
+                    timer.timeout.emit()
+
+    def test_step_applies_to_every_radiator_of_the_room_only(self):
+        screen, room, sent = self._screen(18.0, 18.0)
+        room.plus_btn.click()
+        assert room.target_label.text() == "18,5°"
+        self._flush(screen)
+        assert sent == [("climate.s0", 18.5), ("climate.s1", 18.5)]
+
+    @pytest.mark.parametrize("button, expected", [("plus_btn", 18.5),
+                                                  ("minus_btn", 14.0)])
+    def test_different_targets_are_brought_together(self, button, expected):
+        screen, room, _ = self._screen(18.5, 14.0)
+        assert room.target_label.text() == "14–18,5°"
+        getattr(room, button).click()
+        assert [screen.cards[f"climate.s{i}"].target for i in (0, 1)] == [expected] * 2
+
+    def test_radiator_change_shows_on_the_room(self):
+        screen, room, _ = self._screen(18.0, 18.0)
+        room.open_btn.click()
+        screen.cards["climate.s0"].plus_btn.click()
+        screen._on_back()
+        assert room.target_label.text() == "18–18,5°"
+
+    def test_pending_change_survives_a_refresh(self):
+        screen, room, _ = self._screen(18.0, 18.0)
+        room.plus_btn.click()
+        screen.set_state(ha.OK, [c.radiator for c in screen.cards.values()])
+        assert room.target_label.text() == "18,5°"
+
+    def test_mode_off_and_back_restores_each_target(self):
+        screen, room, sent = self._screen(18.0, 16.0, modes=["heat", "off"])
+        room.mode_btn.click()
+        assert room.mode_btn.text() == "Arrêt"
+        assert room.target_label.text() == "—" and not room.plus_btn.isEnabled()
+        room.mode_btn.click()
+        assert room.target_label.text() == "16–18°"
+        sent.clear()
+        room.mode_btn.click()
+        self._flush(screen)
+        assert [s[:2] for s in sent] == [("climate.s0", "off"), ("climate.s1", "off")]
+
+    def test_mixed_modes_switch_everything_on(self):
+        screen = HeatingScreen()
+        screen.set_state(ha.OK, [
+            make_radiator(entity_id="climate.a", room="Studio"),
+            make_radiator(entity_id="climate.b", room="Studio", mode="off",
+                          target_temp=None),
+            make_radiator(room="Salon")])
+        room = screen.room_cards["Studio"]
+        assert room.mode_btn.text() == "Mixte"
+        room.mode_btn.click()
+        assert room.mode_btn.text() == "Manuel"
+
+    def test_unreachable_radiator_is_left_alone(self):
+        screen = HeatingScreen()
+        screen.set_state(ha.OK, [
+            make_radiator(entity_id="climate.a", room="Studio", available=False,
+                          mode=""),
+            make_radiator(room="Salon")])
+        room = screen.room_cards["Studio"]
+        assert not room.mode_btn.isEnabled() and not room.plus_btn.isEnabled()
+        assert room.target_label.text() == "—"
+
+
 class TestHeatingRooms:
     def _radiators(self):
         return [
@@ -3181,7 +3272,7 @@ class TestHeatingRooms:
         screen.set_state(ha.OK, self._radiators())
         assert screen.rooms_scroll.isVisible() and not screen.scroll.isVisible()
 
-        screen.room_buttons["Salon"].click()
+        screen.room_cards["Salon"].open_btn.click()
         assert screen.scroll.isVisible() and screen.title_label.text() == "Salon"
         assert screen.cards["climate.b"].isVisible()
         assert not screen.cards["climate.a"].isVisible()
@@ -3195,7 +3286,7 @@ class TestHeatingRooms:
         screen = HeatingScreen()
         screen.show()
         screen.set_state(ha.OK, self._radiators())
-        screen.room_buttons["Salon"].click()
+        screen.room_cards["Salon"].open_btn.click()
         card = screen.cards["climate.b"]
         screen.set_state(ha.OK, self._radiators())
         assert screen.cards["climate.b"] is card

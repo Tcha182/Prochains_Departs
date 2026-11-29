@@ -1,5 +1,6 @@
-"""Heating screen: the rooms (Home Assistant areas), then one card per
-radiator (Home Assistant thermostat) in the chosen room."""
+"""Heating screen: the rooms (Home Assistant areas), each adjustable as a
+whole, then one card per radiator (Home Assistant thermostat) in the chosen
+room."""
 
 import time
 from datetime import datetime
@@ -61,8 +62,35 @@ def room_summary(radiators: list) -> str:
     return "  ·  ".join(parts)
 
 
+def build_controls(card: QFrame, layout: QHBoxLayout):
+    """The mode button and −/+ target shared by room and radiator cards."""
+    card.mode_btn = QPushButton("")
+    card.mode_btn.setObjectName("radiatorModeBtn")
+    layout.addWidget(card.mode_btn)
+
+    card.minus_btn = QPushButton("−")
+    card.minus_btn.setObjectName("tempBtn")
+    layout.addWidget(card.minus_btn)
+
+    card.target_label = QLabel("")
+    card.target_label.setObjectName("radiatorTarget")
+    card.target_label.setAlignment(Qt.AlignCenter)
+    card.target_label.setFixedWidth(104)
+    layout.addWidget(card.target_label)
+
+    card.plus_btn = QPushButton("+")
+    card.plus_btn.setObjectName("tempBtn")
+    layout.addWidget(card.plus_btn)
+
+
+def next_step(target: float, direction: int, step: float) -> float:
+    """One −/+ tap, landing on a multiple of the step (19.3 + 0.5 -> 20.0,
+    not 19.8)."""
+    return round((target + direction * step) / step) * step
+
+
 class RoomButton(QPushButton):
-    """A room in the list: its name and a one-line summary."""
+    """The tappable part of a room card: name and a one-line summary."""
 
     def __init__(self, room: str, parent=None):
         super().__init__(parent)
@@ -70,7 +98,7 @@ class RoomButton(QPushButton):
         self.room = room
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(22, 8, 22, 8)
+        layout.setContentsMargins(12, 8, 8, 8)
         text = QVBoxLayout()
         text.setSpacing(2)
         self.name_label = QLabel(room)
@@ -149,26 +177,10 @@ class RadiatorCard(QFrame):
         left.addWidget(self.info_label)
         layout.addLayout(left, stretch=1)
 
-        self.mode_btn = QPushButton("")
-        self.mode_btn.setObjectName("radiatorModeBtn")
+        build_controls(self, layout)
         self.mode_btn.clicked.connect(self._cycle_mode)
-        layout.addWidget(self.mode_btn)
-
-        self.minus_btn = QPushButton("−")
-        self.minus_btn.setObjectName("tempBtn")
         self.minus_btn.clicked.connect(lambda: self._step(-1))
-        layout.addWidget(self.minus_btn)
-
-        self.target_label = QLabel("")
-        self.target_label.setObjectName("radiatorTarget")
-        self.target_label.setAlignment(Qt.AlignCenter)
-        self.target_label.setFixedWidth(104)
-        layout.addWidget(self.target_label)
-
-        self.plus_btn = QPushButton("+")
-        self.plus_btn.setObjectName("tempBtn")
         self.plus_btn.clicked.connect(lambda: self._step(1))
-        layout.addWidget(self.plus_btn)
 
         self._render()
 
@@ -216,23 +228,37 @@ class RadiatorCard(QFrame):
         self.mode_btn.setText(MODE_LABELS.get(self._mode, self._mode or "—"))
         self.mode_btn.setEnabled(r.available and len(self._modes()) > 1)
 
-        adjustable = (r.available and self._mode != "off"
-                      and self._target is not None)
+        adjustable = self.adjustable
         self.target_label.setText(
             f"{format_temp(self._target)}°" if adjustable else "—")
         self.target_label.setEnabled(adjustable)
         self.minus_btn.setEnabled(adjustable and self._target > r.min_temp)
         self.plus_btn.setEnabled(adjustable and self._target < r.max_temp)
 
+    # ── What is on screen, including changes not confirmed yet ──
+
+    @property
+    def target(self):
+        return self._target
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def adjustable(self) -> bool:
+        return (self.radiator.available and self._mode != "off"
+                and self._target is not None)
+
     # ── Touch actions ──
 
     def _step(self, direction: int):
+        if self._target is not None:
+            self.set_target(next_step(self._target, direction,
+                                      self.radiator.step or 0.5))
+
+    def set_target(self, target: float):
         r = self.radiator
-        if self._target is None:
-            return
-        step = r.step or 0.5
-        # Land on a multiple of the step (19.3 + 0.5 -> 20.0, not 19.8).
-        target = round((self._target + direction * step) / step) * step
         target = round(min(max(target, r.min_temp), r.max_temp), 2)
         if target == self._target:
             return
@@ -246,7 +272,13 @@ class RadiatorCard(QFrame):
         if len(modes) < 2:
             return
         i = modes.index(self._mode) if self._mode in modes else -1
-        self._mode = modes[(i + 1) % len(modes)]
+        self.set_mode(modes[(i + 1) % len(modes)])
+
+    def set_mode(self, mode: str):
+        if (not self.radiator.available or mode == self._mode
+                or mode not in self._modes()):
+            return
+        self._mode = mode
         if self._mode != "off" and self._target is None:
             # Show the target (and let it be adjusted) right away, instead
             # of waiting for the valve to report its own.
@@ -275,6 +307,105 @@ class RadiatorCard(QFrame):
                                      temperature)
 
 
+class RoomCard(QFrame):
+    """A room in the list: tap its name to see its radiators one by one, or
+    set them all at once with the mode and −/+ buttons.
+
+    It drives the RadiatorCards of the room, which send the commands and hold
+    the changes until Home Assistant reports them. When the targets differ,
+    the first tap brings them together: + on the highest, − on the lowest.
+    """
+
+    def __init__(self, room: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("radiatorCard")
+        self.room = room
+        self.members = []  # [RadiatorCard]
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(2, 2, 10, 2)
+        layout.setSpacing(10)
+        self.open_btn = RoomButton(room)
+        layout.addWidget(self.open_btn, stretch=1)
+
+        build_controls(self, layout)
+        self.mode_btn.clicked.connect(self._cycle_mode)
+        self.minus_btn.clicked.connect(lambda: self._step(-1))
+        self.plus_btn.clicked.connect(lambda: self._step(1))
+
+    def update_from(self, members: list):
+        self.members = members
+        self.open_btn.update_from([c.radiator for c in members])
+        self.render()
+
+    def _switchable(self) -> list:
+        return [c for c in self.members
+                if c.radiator.available and len(c._modes()) > 1]
+
+    def _targets(self) -> list:
+        return [c.target for c in self.members if c.adjustable]
+
+    def render(self):
+        modes = {c.mode for c in self._switchable()
+                 or [c for c in self.members if c.radiator.available]}
+        if len(modes) > 1:
+            text = "Mixte"
+        else:
+            mode = next(iter(modes), "")
+            text = MODE_LABELS.get(mode, mode or "—")
+        self.mode_btn.setText(text)
+        self.mode_btn.setEnabled(bool(self._switchable()))
+
+        targets = self._targets()
+        mixed = len(set(targets)) > 1
+        if not targets:
+            text = "—"
+        elif mixed:
+            # "14–18,5°": the range, in a size that fits.
+            low, high = (format_temp(t).replace(",0", "")
+                         for t in (min(targets), max(targets)))
+            text = f"{low}–{high}°"
+        else:
+            text = f"{format_temp(targets[0])}°"
+        self.target_label.setText(text)
+        self.target_label.setStyleSheet("font-size: 21px;" if mixed else "")
+        self.target_label.setEnabled(bool(targets))
+        adjustable = [c for c in self.members if c.adjustable]
+        self.minus_btn.setEnabled(mixed or any(
+            c.target > c.radiator.min_temp for c in adjustable))
+        self.plus_btn.setEnabled(mixed or any(
+            c.target < c.radiator.max_temp for c in adjustable))
+
+    def _step(self, direction: int):
+        adjustable = [c for c in self.members if c.adjustable]
+        if not adjustable:
+            return
+        targets = self._targets()
+        target = max(targets) if direction > 0 else min(targets)
+        if len(set(targets)) == 1:
+            target = next_step(target, direction,
+                               max(c.radiator.step or 0.5 for c in adjustable))
+        for card in adjustable:
+            card.set_target(target)
+        self.render()
+
+    def _cycle_mode(self):
+        cards = self._switchable()
+        modes = [m for m in MODE_CYCLE if any(m in c._modes() for c in cards)]
+        if not modes:
+            return
+        current = {c.mode for c in cards}
+        if len(current) > 1:
+            mode = modes[0]  # bring them together
+        else:
+            mode = current.pop()
+            i = modes.index(mode) if mode in modes else -1
+            mode = modes[(i + 1) % len(modes)]
+        for card in cards:
+            card.set_mode(mode)
+        self.render()
+
+
 class HeatingScreen(QWidget):
     """Rooms, then the radiators of one room, or what is still to be set up
     in Home Assistant. With a single room, its radiators are shown directly."""
@@ -287,7 +418,7 @@ class HeatingScreen(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.cards = {}  # {entity_id: RadiatorCard}, in display order
-        self.room_buttons = {}  # {room: RoomButton}, in display order
+        self.room_cards = {}  # {room: RoomCard}, in display order
         self._groups = []  # [(room, [Radiator])]
         self._room = None  # room being shown, None for the list of rooms
         self._setup_ui()
@@ -435,16 +566,18 @@ class HeatingScreen(QWidget):
 
         groups = group_by_room(radiators)
         names = [room for room, _ in groups]
-        if names != list(self.room_buttons):
+        if names != list(self.room_cards):
             self._clear_rooms()
             for room in names:
-                button = RoomButton(room)
-                button.clicked.connect(lambda _=False, r=room: self._open_room(r))
-                self.room_buttons[room] = button
-                self.rooms_layout.insertWidget(self.rooms_layout.count() - 1, button)
+                card = RoomCard(room)
+                card.open_btn.clicked.connect(
+                    lambda _=False, r=room: self._open_room(r))
+                self.room_cards[room] = card
+                self.rooms_layout.insertWidget(self.rooms_layout.count() - 1, card)
         self._groups = groups
         for room, members in groups:
-            self.room_buttons[room].update_from(members)
+            self.room_cards[room].update_from(
+                [self.cards[r.entity_id] for r in members])
         if self._room not in names:
             self._room = None
         self._apply_view()
@@ -455,6 +588,9 @@ class HeatingScreen(QWidget):
         single = len(self._groups) == 1
         if self._room is None and not single:
             self.title_label.setText("Chauffage")
+            # Radiators may have been changed one by one in the meantime.
+            for card in self.room_cards.values():
+                card.render()
             self.scroll.hide()
             self.rooms_scroll.show()
             return
@@ -484,10 +620,10 @@ class HeatingScreen(QWidget):
         self.cards = {}
 
     def _clear_rooms(self):
-        for button in self.room_buttons.values():
-            self.rooms_layout.removeWidget(button)
-            button.deleteLater()
-        self.room_buttons = {}
+        for card in self.room_cards.values():
+            self.rooms_layout.removeWidget(card)
+            card.deleteLater()
+        self.room_cards = {}
         self._groups = []
 
     def _set_status(self, text: str, error: bool = False):

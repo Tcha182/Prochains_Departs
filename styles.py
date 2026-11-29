@@ -299,9 +299,8 @@ _HEATING_QSS = """
 }
 #roomBtn {
     background-color: transparent;
-    border: 1px solid %(border)s;
-    border-radius: 10px;
-    margin: 0 8px;
+    border: none;
+    border-radius: 8px;
     min-height: 72px;
 }
 #roomBtn:pressed {
