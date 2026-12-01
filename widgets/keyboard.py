@@ -89,13 +89,7 @@ class VirtualKeyboard(QFrame):
             layout.addLayout(row_layout)
 
     def _display_text(self, key):
-        if key == "\u2423":
-            return "espace"
-        if key == "\u21e7":
-            return "\u21e7"
-        if key == "\u232b":
-            return "\u232b"
-        return key
+        return "espace" if key == "\u2423" else key
 
     def set_target(self, widget):
         self._target = widget
@@ -115,6 +109,9 @@ class VirtualKeyboard(QFrame):
         elif key == "\u232b":  # backspace
             self._target.backspace()
         elif key == "OK":
+            # Give up the focus too: the keyboard opens on focus, so tapping
+            # the same field again wouldn't bring it back.
+            self._target.clearFocus()
             self.hide()
         elif key == "\u2423":  # space
             self._target.insert(" ")

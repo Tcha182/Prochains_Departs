@@ -131,6 +131,78 @@ def _text_search_records(url: str, field: str, query: str,
     return resp.json()
 
 
+def _ods_records(dataset: str) -> str:
+    return f"{OPEN_DATA_BASE}/catalog/datasets/{dataset}/records"
+
+
+def _ods_get(dataset: str, params: dict) -> list:
+    """Records of an IDFM open-data dataset."""
+    resp = requests.get(_ods_records(dataset), params=params, timeout=REQUEST_TIMEOUT)
+    resp.raise_for_status()
+    return resp.json().get("results", [])
+
+
+# ─── SIRI Lite ───────────────────────────────────────────────────────────────
+
+def _siri_get(url: str, params: dict) -> dict:
+    resp = requests.get(url, headers={"apikey": get_api_token()}, params=params,
+                        timeout=REQUEST_TIMEOUT)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _fetch_stop_monitoring(stop_area_id: str, line_id: str) -> dict:
+    return _siri_get(SIRI_URL, {
+        "MonitoringRef": f"STIF:StopArea:SP:{stop_area_id}:",
+        "LineRef": f"STIF:Line::{line_id}:",
+    })
+
+
+def _siri_visits(data: dict) -> list:
+    try:
+        delivery = data["Siri"]["ServiceDelivery"]["StopMonitoringDelivery"][0]
+    except (KeyError, IndexError):
+        return []
+    return delivery.get("MonitoredStopVisit") or []
+
+
+def _siri_value(node, default: str = "") -> str:
+    """Text of a SIRI field, which comes as {"value": ...}, a list of those,
+    a plain string, or null."""
+    if isinstance(node, list):
+        node = node[0] if node else None
+    if isinstance(node, dict):
+        node = node.get("value")
+    return node if isinstance(node, str) and node else default
+
+
+# ─── Base of the search workers ──────────────────────────────────────────────
+
+class QueryWorker(QObject):
+    """One-off query: `finished` is always emitted (the thread quits on it),
+    after `error` and with an empty list when the query failed."""
+
+    error = pyqtSignal(str)
+
+    def run(self):
+        results = []
+        try:
+            results = self._query()
+        except requests.RequestException as e:
+            log.warning("%s failed: %s", type(self).__name__, e)
+            self.error.emit(_network_error_message(e))
+        except Exception as e:
+            log.exception("unexpected error in %s", type(self).__name__)
+            self.error.emit(f"Erreur inattendue: {e}")
+        self._emit_finished(results)
+
+    def _query(self) -> list:
+        raise NotImplementedError
+
+    def _emit_finished(self, results: list):
+        self.finished.emit(results)
+
+
 # ─── Departure Worker ───────────────────────────────────────────────────────
 
 class DepartureWorker(QObject):
@@ -179,18 +251,8 @@ class DepartureWorker(QObject):
         """Fetch one (stop_area, line) group. Returns (results_dict, error_or_None)."""
         stop_area_id, line_id = key
         try:
-            headers = {"apikey": get_api_token()}
-            params = {
-                "MonitoringRef": f"STIF:StopArea:SP:{stop_area_id}:",
-                "LineRef": f"STIF:Line::{line_id}:",
-            }
-            resp = requests.get(SIRI_URL, headers=headers, params=params,
-                                timeout=REQUEST_TIMEOUT)
-            resp.raise_for_status()
-            fetch_ts = time.time()
-            data = resp.json()
-
-            all_departures = self._parse_departures(data, fetch_ts)
+            data = _fetch_stop_monitoring(stop_area_id, line_id)
+            all_departures = self._parse_departures(data, time.time())
 
             # Distribute departures to each favourite based on direction
             results = {}
@@ -203,7 +265,8 @@ class DepartureWorker(QObject):
                     and (not fav.direction or d.direction_ref == fav.direction)
                     and not is_same_place(stop_norm, normalize(d.destination))
                 ]
-                matched.sort(key=lambda d: d.expected_iso or "")
+                # Departures without a time go last, not ahead of the next train
+                matched.sort(key=lambda d: (not d.expected_iso, d.eta_seconds))
                 results[fav.key] = matched[:5]
             return results, None
 
@@ -212,68 +275,40 @@ class DepartureWorker(QObject):
             log.warning("departure fetch failed (stop %s, line %s): %s",
                         stop_area_id, line_id, e)
             return {}, _network_error_message(e)
-        except (KeyError, ValueError) as e:
+        except Exception as e:
+            # One odd response must not cost the other stops their refresh.
+            log.exception("bad departure data (stop %s, line %s)",
+                          stop_area_id, line_id)
             return {}, f"Erreur données: {e}"
 
     def _parse_departures(self, data, fetch_ts):
-        departures = []
-        try:
-            service = data["Siri"]["ServiceDelivery"]
-            delivery = service["StopMonitoringDelivery"][0]
-            visits = delivery.get("MonitoredStopVisit", [])
-        except (KeyError, IndexError):
-            return departures
-
         # ETAs are computed against the server's clock: the Pi has no RTC, so
         # the local clock can be minutes off right after boot (before NTP).
+        service = data.get("Siri", {}).get("ServiceDelivery", {})
         server_ts = _parse_iso_epoch(service.get("ResponseTimestamp", "")) or fetch_ts
 
-        for visit in visits:
-            journey = visit.get("MonitoredVehicleJourney", {})
-            call = journey.get("MonitoredCall", {})
-
-            destination = journey.get("DestinationName") or [{}]
-            if isinstance(destination, list):
-                destination = destination[0].get("value", "?") if destination else "?"
-            elif not isinstance(destination, str):
-                destination = "?"
-
+        departures = []
+        for visit in _siri_visits(data):
+            journey = visit.get("MonitoredVehicleJourney") or {}
+            call = journey.get("MonitoredCall") or {}
             expected_time = (
                 call.get("ExpectedDepartureTime")
                 or call.get("ExpectedArrivalTime")
                 or call.get("AimedDepartureTime")
             )
-
-            line_name = journey.get("PublishedLineName") or [{}]
-            if isinstance(line_name, list):
-                line_name = line_name[0].get("value", "") if line_name else ""
-            elif not isinstance(line_name, str):
-                line_name = ""
-
-            line_ref = journey.get("LineRef", {}).get("value", "")
-            dep_status = call.get("DepartureStatus", "")
-            vehicle_at_stop = call.get("VehicleAtStop", False)
-            direction_ref = journey.get("DirectionRef", {}).get("value", "")
-
-            # Compute eta_seconds relative to the server timestamp
-            eta_seconds = 0.0
-            if expected_time:
-                expected_epoch = _parse_iso_epoch(expected_time)
-                if expected_epoch is not None:
-                    eta_seconds = expected_epoch - server_ts
-
+            expected_epoch = _parse_iso_epoch(expected_time)
             departures.append(Departure(
-                line_name=line_name,
-                line_id=line_ref,
-                destination=destination,
+                line_name=_siri_value(journey.get("PublishedLineName")),
+                line_id=_siri_value(journey.get("LineRef")),
+                destination=_siri_value(journey.get("DestinationName"), "?"),
                 expected_iso=expected_time or "",
-                departure_status=dep_status,
-                vehicle_at_stop=vehicle_at_stop,
-                direction_ref=direction_ref,
+                departure_status=call.get("DepartureStatus") or "",
+                vehicle_at_stop=bool(call.get("VehicleAtStop")),
+                direction_ref=_siri_value(journey.get("DirectionRef")),
                 fetch_timestamp=fetch_ts,
-                eta_seconds=eta_seconds,
+                eta_seconds=(expected_epoch - server_ts
+                             if expected_epoch is not None else 0.0),
             ))
-
         return departures
 
 
@@ -312,14 +347,8 @@ class TrafficWorker(QObject):
         self.finished.emit(results)
 
     def _fetch_line(self, line_id: str) -> list:
-        resp = requests.get(
-            GENERAL_MESSAGE_URL,
-            headers={"apikey": get_api_token()},
-            params={"LineRef": f"STIF:Line::{line_id}:"},
-            timeout=REQUEST_TIMEOUT,
-        )
-        resp.raise_for_status()
-        return self.parse(resp.json(), time.time())
+        data = _siri_get(GENERAL_MESSAGE_URL, {"LineRef": f"STIF:Line::{line_id}:"})
+        return self.parse(data, time.time())
 
     @classmethod
     def parse(cls, data: dict, fetch_ts: float) -> list:
@@ -356,11 +385,20 @@ class TrafficWorker(QObject):
 
 # ─── Line Search Worker ──────────────────────────────────────────────────────
 
-class LineSearchWorker(QObject):
+LINE_FIELDS = ("id_line,shortname_line,name_line,transportmode,"
+               "colourweb_hexa,textcolourweb_hexa")
+
+
+def _lines_from_records(records: list) -> list:
+    lines = [_line_from_record(r) for r in records]
+    lines.sort(key=lambda line: _natural_sort_key(line.line_name))
+    return lines
+
+
+class LineSearchWorker(QueryWorker):
     """Searches lines by number/name via IDFM referentiel-des-lignes."""
 
     finished = pyqtSignal(list, int)  # [LineAtStop, ...], search_id
-    error = pyqtSignal(str)
 
     def __init__(self, query: str, mode: str = "", search_id: int = 0):
         super().__init__()
@@ -368,93 +406,61 @@ class LineSearchWorker(QObject):
         self.mode = mode
         self.search_id = search_id
 
-    def run(self):
-        try:
-            url = f"{OPEN_DATA_BASE}/catalog/datasets/{LINES_DATASET}/records"
-            mode_clause = f'transportmode="{_sanitize_odsql(self.mode)}"' if self.mode else ""
-            params = {
-                "select": "id_line,shortname_line,name_line,transportmode,colourweb_hexa,textcolourweb_hexa",
-                "limit": 100,  # API maximum; 20 truncated the mode-wide line list
-            }
-            if self.query:
-                data = _text_search_records(url, "shortname_line", self.query,
-                                            params, extra_where=mode_clause)
-            else:
-                if mode_clause:
-                    params["where"] = mode_clause
-                resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
-                resp.raise_for_status()
-                data = resp.json()
+    def _query(self):
+        mode_clause = f'transportmode="{_sanitize_odsql(self.mode)}"' if self.mode else ""
+        params = {
+            "select": LINE_FIELDS,
+            "limit": 100,  # API maximum; 20 truncated the mode-wide line list
+        }
+        if self.query:
+            records = _text_search_records(
+                _ods_records(LINES_DATASET), "shortname_line", self.query,
+                params, extra_where=mode_clause).get("results", [])
+        else:
+            if mode_clause:
+                params["where"] = mode_clause
+            records = _ods_get(LINES_DATASET, params)
+        return _lines_from_records(records)
 
-            results = [_line_from_record(r) for r in data.get("results", [])]
-            results.sort(key=lambda l: _natural_sort_key(l.line_name))
-            self.finished.emit(results, self.search_id)
-        except requests.RequestException as e:
-            log.warning("line search failed: %s", e)
-            self.error.emit(_network_error_message(e))
-            self.finished.emit([], self.search_id)
-        except Exception as e:
-            log.exception("unexpected error in LineSearchWorker")
-            self.error.emit(f"Erreur inattendue: {e}")
-            self.finished.emit([], self.search_id)
+    def _emit_finished(self, results):
+        self.finished.emit(results, self.search_id)
 
 
 # ─── Stops On Line Worker ───────────────────────────────────────────────────
 
-class StopsOnLineWorker(QObject):
+class StopsOnLineWorker(QueryWorker):
     """Gets all stops on a given line via IDFM arrets-lignes."""
 
     finished = pyqtSignal(list)  # [StopOnLine, ...]
-    error = pyqtSignal(str)
 
     PAGE_SIZE = 100  # API maximum per request
     MAX_PAGES = 10   # long bus lines have well over 100 stop records
-
-    def _fetch_all(self, url):
-        """Yield every record for the line, page by page."""
-        for page in range(self.MAX_PAGES):
-            params = {
-                "where": f'id="{_sanitize_odsql(self.route_id)}"',
-                "limit": self.PAGE_SIZE,
-                "offset": page * self.PAGE_SIZE,
-                "select": "stop_name,stop_id",
-            }
-            resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
-            resp.raise_for_status()
-            records = resp.json().get("results", [])
-            yield from records
-            if len(records) < self.PAGE_SIZE:
-                return
 
     def __init__(self, route_id: str):
         super().__init__()
         self.route_id = route_id
 
-    def run(self):
-        try:
-            url = f"{OPEN_DATA_BASE}/catalog/datasets/{STOP_LINES_DATASET}/records"
-            seen = set()
-            results = []
-            for record in self._fetch_all(url):
-                name = record.get("stop_name", "")
-                if not name or name in seen:
-                    continue
-                seen.add(name)
-                results.append(StopOnLine(
-                    stop_name=name,
-                    stop_id=record.get("stop_id", ""),
-                ))
+    def _fetch_all(self):
+        """Yield every record for the line, page by page."""
+        for page in range(self.MAX_PAGES):
+            records = _ods_get(STOP_LINES_DATASET, {
+                "where": f'id="{_sanitize_odsql(self.route_id)}"',
+                "limit": self.PAGE_SIZE,
+                "offset": page * self.PAGE_SIZE,
+                "select": "stop_name,stop_id",
+            })
+            yield from records
+            if len(records) < self.PAGE_SIZE:
+                return
 
-            results.sort(key=lambda s: s.stop_name)
-            self.finished.emit(results)
-        except requests.RequestException as e:
-            log.warning("stops-on-line fetch failed: %s", e)
-            self.error.emit(_network_error_message(e))
-            self.finished.emit([])
-        except Exception as e:
-            log.exception("unexpected error in StopsOnLineWorker")
-            self.error.emit(f"Erreur inattendue: {e}")
-            self.finished.emit([])
+    def _query(self):
+        stops = {}  # name -> StopOnLine, first record wins
+        for record in self._fetch_all():
+            name = record.get("stop_name") or ""
+            if name:
+                stops.setdefault(name, StopOnLine(
+                    stop_name=name, stop_id=record.get("stop_id") or ""))
+        return sorted(stops.values(), key=lambda s: s.stop_name)
 
 
 # ─── Resolve + Direction Probe Worker ──────────────────────────────────────
@@ -510,105 +516,64 @@ class ResolveAndProbeWorker(QObject):
 
         # Bus: numeric part is arrid, need to look up zdaid
         arr_id = self.stop_id.split(":")[-1] if ":" in self.stop_id else self.stop_id
-        url = f"{OPEN_DATA_BASE}/catalog/datasets/{STOPS_DATASET}/records"
-        params = {
+        records = _ods_get(STOPS_DATASET, {
             "where": f'arrid="{_sanitize_odsql(arr_id)}"',
             "limit": 1,
             "select": "arrname,zdaid",
-        }
-        resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        data = resp.json()
-
-        records = data.get("results", [])
+        })
         if records:
-            stop_name = records[0].get("arrname", "")
-            zda_id = str(records[0].get("zdaid", ""))
-            return zda_id, stop_name
+            return str(records[0].get("zdaid") or ""), records[0].get("arrname") or ""
         return "", ""
 
     def _probe_directions(self, stop_area_id):
         """Probe SIRI to discover destination names + direction refs."""
-        headers = {"apikey": get_api_token()}
-        params = {
-            "MonitoringRef": f"STIF:StopArea:SP:{stop_area_id}:",
-            "LineRef": f"STIF:Line::{self.line_id}:",
-        }
-        resp = requests.get(SIRI_URL, headers=headers, params=params,
-                            timeout=REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        data = resp.json()
-
         destinations = {}
-        try:
-            delivery = data["Siri"]["ServiceDelivery"]["StopMonitoringDelivery"][0]
-            visits = delivery.get("MonitoredStopVisit", [])
-        except (KeyError, IndexError):
-            return []
-
-        for visit in visits:
-            journey = visit.get("MonitoredVehicleJourney", {})
-            dest = journey.get("DestinationName") or [{}]
-            if isinstance(dest, list):
-                dest = dest[0].get("value", "?") if dest else "?"
-            dir_ref = journey.get("DirectionRef", {}).get("value", "")
-            if dest and dest != "?" and dest not in destinations:
-                destinations[dest] = dir_ref
-
-        return [(name, ref) for name, ref in destinations.items()]
+        for visit in _siri_visits(_fetch_stop_monitoring(stop_area_id, self.line_id)):
+            journey = visit.get("MonitoredVehicleJourney") or {}
+            dest = _siri_value(journey.get("DestinationName"))
+            if dest:
+                destinations.setdefault(dest, _siri_value(journey.get("DirectionRef")))
+        return list(destinations.items())
 
 
 # ─── Stop Area Search Worker ────────────────────────────────────────────────
 
-class StopAreaSearchWorker(QObject):
+class StopAreaSearchWorker(QueryWorker):
     """Searches stops by name via arrets-lignes, grouped by (stop name, town)."""
 
     finished = pyqtSignal(list, int)  # [StopAreaMatch, ...], search_id
-    error = pyqtSignal(str)
 
     def __init__(self, query: str, search_id: int = 0):
         super().__init__()
         self.query = query
         self.search_id = search_id
 
-    def run(self):
-        try:
-            url = f"{OPEN_DATA_BASE}/catalog/datasets/{STOP_LINES_DATASET}/records"
-            data = _text_search_records(url, "stop_name", self.query,
-                                        {"limit": 100})
+    def _query(self):
+        data = _text_search_records(_ods_records(STOP_LINES_DATASET), "stop_name",
+                                    self.query, {"limit": 100})
+        matches = {}  # (stop_name, town) -> StopAreaMatch
+        for record in data.get("results", []):
+            name = record.get("stop_name") or ""
+            route_id = record.get("id") or ""  # "IDFM:C01371"
+            if not name or not route_id:
+                continue
+            town = record.get("nom_commune") or ""
+            match = matches.setdefault((name, town),
+                                       StopAreaMatch(stop_name=name, town=town))
+            match.routes.setdefault(route_id.split(":")[-1],
+                                    record.get("stop_id") or "")
+        return sorted(matches.values(), key=lambda m: (m.stop_name, m.town))
 
-            matches = {}  # (stop_name, town) -> StopAreaMatch
-            for record in data.get("results", []):
-                name = record.get("stop_name") or ""
-                route_id = record.get("id") or ""  # "IDFM:C01371"
-                stop_id = record.get("stop_id") or ""
-                if not name or not route_id:
-                    continue
-                town = record.get("nom_commune") or ""
-                line_id = route_id.split(":")[-1]
-                match = matches.setdefault((name, town),
-                                           StopAreaMatch(stop_name=name, town=town))
-                match.routes.setdefault(line_id, stop_id)
-
-            results = sorted(matches.values(), key=lambda m: (m.stop_name, m.town))
-            self.finished.emit(results, self.search_id)
-        except requests.RequestException as e:
-            log.warning("stop-name search failed: %s", e)
-            self.error.emit(_network_error_message(e))
-            self.finished.emit([], self.search_id)
-        except Exception as e:
-            log.exception("unexpected error in StopAreaSearchWorker")
-            self.error.emit(f"Erreur inattendue: {e}")
-            self.finished.emit([], self.search_id)
+    def _emit_finished(self, results):
+        self.finished.emit(results, self.search_id)
 
 
 # ─── Line Details Worker ────────────────────────────────────────────────────
 
-class LineDetailsWorker(QObject):
+class LineDetailsWorker(QueryWorker):
     """Fetches full line info (name, colours) for a set of line ids."""
 
     finished = pyqtSignal(list)  # [LineAtStop, ...]
-    error = pyqtSignal(str)
 
     MAX_LINES = 40  # keep the OR-joined where clause bounded
 
@@ -616,35 +581,15 @@ class LineDetailsWorker(QObject):
         super().__init__()
         self.line_ids = list(line_ids)[:self.MAX_LINES]
 
-    def run(self):
-        try:
-            if not self.line_ids:
-                self.finished.emit([])
-                return
-            url = f"{OPEN_DATA_BASE}/catalog/datasets/{LINES_DATASET}/records"
-            where = " OR ".join(
-                f'id_line="{_sanitize_odsql(lid)}"' for lid in self.line_ids
-            )
-            params = {
-                "select": "id_line,shortname_line,name_line,transportmode,colourweb_hexa,textcolourweb_hexa",
-                "where": where,
-                "limit": 100,
-            }
-            resp = requests.get(url, params=params, timeout=REQUEST_TIMEOUT)
-            resp.raise_for_status()
-            data = resp.json()
-
-            results = [_line_from_record(r) for r in data.get("results", [])]
-            results.sort(key=lambda l: _natural_sort_key(l.line_name))
-            self.finished.emit(results)
-        except requests.RequestException as e:
-            log.warning("line details fetch failed: %s", e)
-            self.error.emit(_network_error_message(e))
-            self.finished.emit([])
-        except Exception as e:
-            log.exception("unexpected error in LineDetailsWorker")
-            self.error.emit(f"Erreur inattendue: {e}")
-            self.finished.emit([])
+    def _query(self):
+        if not self.line_ids:
+            return []
+        return _lines_from_records(_ods_get(LINES_DATASET, {
+            "select": LINE_FIELDS,
+            "where": " OR ".join(
+                f'id_line="{_sanitize_odsql(lid)}"' for lid in self.line_ids),
+            "limit": 100,
+        }))
 
 
 # ─── WiFi Scan Worker ────────────────────────────────────────────────────────
@@ -679,45 +624,52 @@ class WiFiStatusWorker(QObject):
 
 
 class WiFiScanWorker(QObject):
-    """Scans for available WiFi networks using nmcli."""
+    """Scans for available WiFi networks using nmcli. Like QueryWorker, a
+    failure emits `error`, then `finished` with an empty list."""
 
     finished = pyqtSignal(list)  # [{"ssid", "signal", "security", "in_use"}, ...]
+    error = pyqtSignal(str)
 
     def run(self):
+        networks = []
         try:
-            result = subprocess.run(
-                ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
-                 "device", "wifi", "list", "--rescan", "yes"],
-                capture_output=True, text=True, timeout=15,
-            )
-            networks = []
-            seen = set()
-            for line in result.stdout.strip().splitlines():
-                parts = _split_nmcli(line)
-                if len(parts) < 4:
-                    continue
-                in_use = parts[0].strip() == "*"
-                ssid = parts[1].strip()
-                if not ssid or ssid in seen:
-                    continue
-                seen.add(ssid)
-                signal = int(parts[2]) if parts[2].isdigit() else 0
-                security = parts[3].strip()
-                networks.append({
-                    "ssid": ssid,
-                    "signal": signal,
-                    "security": security,
-                    "in_use": in_use,
-                })
-            # Sort: connected first, then by signal strength descending
-            networks.sort(key=lambda n: (-n["in_use"], -n["signal"]))
-            self.finished.emit(networks)
+            networks = self._scan()
         except FileNotFoundError:
-            self.finished.emit([{"ssid": "WiFi non disponible", "signal": 0, "security": "", "in_use": False}])
-        except (subprocess.TimeoutExpired, OSError):
-            self.finished.emit([])
-        except Exception:
-            self.finished.emit([])
+            self.error.emit("WiFi non disponible")
+        except subprocess.TimeoutExpired:
+            self.error.emit("Délai d'attente dépassé")
+        except Exception as e:
+            log.warning("WiFi scan failed: %s", e)
+            self.error.emit("Échec de la recherche WiFi")
+        self.finished.emit(networks)
+
+    def _scan(self) -> list:
+        result = subprocess.run(
+            ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
+             "device", "wifi", "list", "--rescan", "yes"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode != 0:
+            raise OSError(result.stderr.strip() or f"nmcli: {result.returncode}")
+        networks = {}
+        for line in result.stdout.splitlines():
+            parts = _split_nmcli(line)
+            if len(parts) < 4:
+                continue
+            ssid = parts[1].strip()
+            in_use = parts[0].strip() == "*"
+            # A network with several access points is listed once for each:
+            # keep the first (strongest), unless another is the one in use.
+            if not ssid or (ssid in networks and not in_use):
+                continue
+            networks[ssid] = {
+                "ssid": ssid,
+                "signal": int(parts[2]) if parts[2].isdigit() else 0,
+                "security": parts[3].strip(),
+                "in_use": in_use,
+            }
+        # Sort: connected first, then by signal strength descending
+        return sorted(networks.values(), key=lambda n: (-n["in_use"], -n["signal"]))
 
 
 # ─── WiFi Connect Worker ────────────────────────────────────────────────────

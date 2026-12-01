@@ -4,15 +4,15 @@ Entry point: MainWindow with auto-refresh, countdown interpolation, and favourit
 """
 
 import glob
-from functools import partial
 import logging
 import logging.handlers
 import os
+import platform
 import socket
 import sys
 import time
-import platform
 from datetime import datetime
+from functools import partial
 
 from PyQt5.QtCore import Qt, QTimer, QEvent
 from PyQt5.QtWidgets import QApplication, QMainWindow, QStackedWidget, QLineEdit
@@ -26,7 +26,7 @@ from api import (
     ResolveAndProbeWorker, StopAreaSearchWorker, LineDetailsWorker,
     WiFiScanWorker, WiFiStatusWorker, WiFiConnectWorker, UpdateWorker,
     TrafficWorker,
-    start_worker,
+    set_api_token, start_worker,
 )
 import ha
 from widgets import (
@@ -61,13 +61,17 @@ REFRESH_STALL_SECONDS = 90
 # No successful departure fetch for this long while awake: restart the app
 # (systemd's Restart=always relaunches it) to shed any bad in-process state.
 SELF_RESTART_AFTER_SECONDS = 15 * 60
-HEATING_PAGE = 3  # index of the heating screen in the stack
+# Screens, by index in the stack
+HOME_PAGE, SEARCH_PAGE, SETTINGS_PAGE, HEATING_PAGE = range(4)
 HEATING_REFRESH_MS = 20 * 1000  # only while the heating screen is showing
 # After a command, a battery valve takes a few seconds to apply and report
 # it: look again once it most likely has.
 HEATING_CONFIRM_MS = 3 * 1000
 # Left alone on the heating screen, go back to the departures.
 HEATING_IDLE_RETURN_S = 120
+# Same for the search and settings screens, longer: typing an API key takes
+# a while. (The screen only goes to sleep from the departures.)
+IDLE_RETURN_S = 5 * 60
 
 log = logging.getLogger("departs.main")
 
@@ -102,6 +106,15 @@ def setup_logging() -> None:
     stream = logging.StreamHandler()
     stream.setFormatter(fmt)
     root.addHandler(stream)
+
+
+def log_uncaught(exc_type, exc, tb) -> None:
+    """Uncaught exception, typically in a Qt slot: PyQt aborts the process
+    on those. Leave a trace in app.log, then exit; systemd relaunches us."""
+    log.critical("uncaught exception, restarting", exc_info=(exc_type, exc, tb))
+    app = QApplication.instance()
+    if app is not None:
+        app.exit(1)
 
 
 class MainWindow(QMainWindow):
@@ -292,11 +305,11 @@ class MainWindow(QMainWindow):
 
     def _show_search(self):
         self.search.reset()
-        self.stack.setCurrentIndex(1)
+        self.stack.setCurrentIndex(SEARCH_PAGE)
 
     def _show_home(self):
         self.heating_timer.stop()
-        self.stack.setCurrentIndex(0)
+        self.stack.setCurrentIndex(HOME_PAGE)
 
     def _show_heating(self):
         self.heating.show_loading()
@@ -306,7 +319,7 @@ class MainWindow(QMainWindow):
 
     def _show_settings(self):
         self.settings_screen.stack.setCurrentIndex(0)
-        self.stack.setCurrentIndex(2)
+        self.stack.setCurrentIndex(SETTINGS_PAGE)
         self._launch_worker(WiFiStatusWorker(), self.settings_screen.set_wifi_status)
 
     # ── Favourites management ────────────────────────────────────────────────
@@ -340,7 +353,6 @@ class MainWindow(QMainWindow):
             return
         self.favourites[i], self.favourites[j] = self.favourites[j], self.favourites[i]
         save_favourites(self.favourites)
-        self.departure_map.pop(fav.key, None)
         self._rebuild_home()
 
     def _rebuild_home(self):
@@ -523,12 +535,13 @@ class MainWindow(QMainWindow):
             else:
                 self.home.set_next_refresh("")
 
-        # The heating screen is a detour: once it's left alone, return to
-        # the departures (where the sleep timer applies again).
-        if (self.stack.currentIndex() == HEATING_PAGE and not self._sleeping
-                and time.monotonic() - self._last_interaction_time
-                > HEATING_IDLE_RETURN_S):
-            self._show_home()
+        # The other screens are a detour: once left alone, return to the
+        # departures (where the sleep timer applies again).
+        page = self.stack.currentIndex()
+        if page != HOME_PAGE and not self._sleeping:
+            limit = HEATING_IDLE_RETURN_S if page == HEATING_PAGE else IDLE_RETURN_S
+            if time.monotonic() - self._last_interaction_time > limit:
+                self._show_home()
 
         # Sleep check. During the nocturnal pause (no refreshes, stale data)
         # the sleep screen always kicks in — even if sleep is disabled, and
@@ -542,7 +555,7 @@ class MainWindow(QMainWindow):
             effective_delay = sleep_delay
             home_only = True
         if (effective_delay > 0 and not self._sleeping
-                and (not home_only or self.stack.currentIndex() == 0)):
+                and (not home_only or self.stack.currentIndex() == HOME_PAGE)):
             idle = time.monotonic() - self._last_interaction_time
             if idle > effective_delay * 60:
                 self._enter_sleep()
@@ -659,21 +672,26 @@ class MainWindow(QMainWindow):
         set_theme(name)
         self._settings.theme = name
         save_settings(self._settings)
+        self.home.apply_theme()
 
     def _on_sleep_delay_changed(self, minutes: int):
         self._settings.sleep_delay_minutes = minutes
         save_settings(self._settings)
 
     def _on_api_token_saved(self, token: str):
-        save_api_token(token)
+        set_api_token(save_api_token(token))
+        self._refresh_departures(force=True)
+        self._refresh_traffic()
 
     # ── WiFi workers ─────────────────────────────────────────────────────────
 
     def _on_wifi_scan(self):
-        self._launch_worker(WiFiScanWorker(), self.settings_screen.on_wifi_scan_results)
+        self._launch_worker(WiFiScanWorker(), self.settings_screen.on_wifi_scan_results,
+                            on_error=self.settings_screen.show_wifi_error)
 
     def _on_wifi_connect(self, ssid: str, password: str):
-        self._launch_worker(WiFiConnectWorker(ssid, password), self.settings_screen.on_wifi_connect_result)
+        self._launch_worker(WiFiConnectWorker(ssid, password),
+                            self.settings_screen.on_wifi_connect_result)
 
     # ── Update worker ────────────────────────────────────────────────────────
 
@@ -697,14 +715,11 @@ class MainWindow(QMainWindow):
                                 msg, sid, self.search._search_id))
 
     def _on_stops_on_line(self, route_id: str):
-        self._launch_worker(StopsOnLineWorker(route_id),
-                            self.search.on_stop_results,
-                            on_error=self.search.show_error)
+        self._launch_step(StopsOnLineWorker(route_id), self.search.on_stop_results)
 
     def _on_resolve_and_probe(self, stop_id: str, line_id: str):
-        self._launch_worker(ResolveAndProbeWorker(stop_id, line_id),
-                            self.search.on_directions_results,
-                            on_error=self.search.show_error)
+        self._launch_step(ResolveAndProbeWorker(stop_id, line_id),
+                          self.search.on_directions_results)
 
     def _on_stop_area_search(self, query: str, search_id: int):
         self._launch_worker(StopAreaSearchWorker(query, search_id),
@@ -720,9 +735,22 @@ class MainWindow(QMainWindow):
             self.search.show_error(msg)
 
     def _on_line_details(self, line_ids: list):
-        self._launch_worker(LineDetailsWorker(line_ids),
-                            self.search.on_lines_at_stop_results,
-                            on_error=self.search.show_error)
+        self._launch_step(LineDetailsWorker(line_ids),
+                          self.search.on_lines_at_stop_results)
+
+    def _launch_step(self, worker, on_results):
+        """Run a search step, dropping its answer (or error) if the user has
+        moved on since: stops of line A must not show up under line B."""
+        request_id = self.search.step_request_id
+
+        def if_current(callback, *args):
+            if request_id == self.search.step_request_id:
+                callback(*args)
+
+        self._launch_worker(
+            worker,
+            lambda *args: if_current(on_results, *args),
+            on_error=lambda msg: if_current(self.search.show_error, msg))
 
     # ── Thread/worker cleanup ────────────────────────────────────────────────
 
@@ -735,6 +763,7 @@ class MainWindow(QMainWindow):
 
 def main():
     setup_logging()
+    sys.excepthook = log_uncaught
     log.info("app starting")
     app = QApplication(sys.argv)
 

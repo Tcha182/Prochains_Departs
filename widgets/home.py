@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (
 
 from models import Favourite, Departure
 from styles import THEME_COLORS, get_theme, Icons, icon_font
-from widgets.common import make_touch_scroll_area
+from widgets.common import make_line_badge, make_touch_scroll_area, set_status_text
 
 
 FRENCH_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi",
@@ -39,17 +39,9 @@ class DepartureCard(QFrame):
 
         # Line badge — prefer badge_name (from favourite) over SIRI line_name
         display_name = badge_name or departure.line_name or ""
-        self.badge = QLabel(display_name)
+        self.badge = make_line_badge(display_name, line_color, line_text_color,
+                                     width=54, font_px=15, padding_px=2)
         self.badge.setObjectName("lineBadge")
-        self.badge.setAlignment(Qt.AlignCenter)
-        self.badge.setFixedWidth(54)
-        bg = line_color if line_color else "FFFFFF"
-        fg = line_text_color if line_text_color else "000000"
-        self.badge.setStyleSheet(
-            f"background-color: #{bg}; color: #{fg}; "
-            f"border-radius: 6px; padding: 2px 8px; "
-            f"font-size: 15px; font-weight: bold;"
-        )
 
         # Middle: destination + status
         mid = QVBoxLayout()
@@ -369,12 +361,15 @@ class HomeScreen(QWidget):
 
     def _toggle_edit_mode(self):
         self.edit_mode = not self.edit_mode
+        self.apply_theme()
+        self.edit_toggled.emit()
+
+    def apply_theme(self):
+        """Recolour what isn't covered by the stylesheet."""
         colors = THEME_COLORS[get_theme()]
         self.edit_btn.setStyleSheet(
             f"background-color: {colors['edit_active_bg']}; color: {colors['edit_active_fg']};"
-            if self.edit_mode else ""
-        )
-        self.edit_toggled.emit()
+            if self.edit_mode else "")
 
     def populate(self, favourites, departure_map, delete_callback=None,
                  stale_keys=(), traffic=None, move_callback=None):
@@ -462,15 +457,12 @@ class HomeScreen(QWidget):
         now = now or datetime.now()
         self.header_clock.setText(now.strftime("%H:%M"))
         # Spelled out by hand: the Pi image has no French locale installed.
+        day = "1er" if now.day == 1 else now.day
         self.header_date.setText(
-            f"{FRENCH_DAYS[now.weekday()]} {now.day} {FRENCH_MONTHS[now.month - 1]}")
+            f"{FRENCH_DAYS[now.weekday()]} {day} {FRENCH_MONTHS[now.month - 1]}")
 
     def set_updated_time(self, text: str, error: bool = False):
-        self.updated_label.setText(text)
-        # Errors must stand out from the dim routine status text.
-        self.updated_label.setStyleSheet(
-            f"color: {THEME_COLORS[get_theme()]['countdown_imminent']};"
-            if error else "")
+        set_status_text(self.updated_label, text, error)
 
     def set_next_refresh(self, text: str):
         self.next_refresh_label.setText(text)
@@ -509,6 +501,3 @@ class SleepOverlay(QWidget):
 
     def mousePressEvent(self, event):
         self.tapped.emit()
-
-
-# ─── SettingsScreen ──────────────────────────────────────────────────────────
