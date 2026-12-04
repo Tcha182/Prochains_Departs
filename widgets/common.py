@@ -1,9 +1,93 @@
-"""Touch helpers shared by every screen."""
+"""Helpers shared by every screen: touch handling, page building blocks."""
 
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QEvent
 from PyQt5.QtWidgets import (
-    QFrame, QScrollArea, QScroller, QScrollerProperties, QApplication,
+    QWidget, QFrame, QLabel, QPushButton, QHBoxLayout, QVBoxLayout, QScrollArea,
+    QScroller, QScrollerProperties, QApplication,
 )
+
+from styles import THEME_COLORS, get_theme, Icons, icon_font
+
+
+# ─── Page building blocks ────────────────────────────────────────────────────
+
+def make_page():
+    """Empty page. Returns (page, its layout)."""
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    return page, layout
+
+
+def make_icon_button(icon: str, name: str, size: int, on_click) -> QPushButton:
+    btn = QPushButton(icon)
+    btn.setObjectName(name)
+    btn.setFont(icon_font(size))
+    btn.clicked.connect(lambda: on_click())
+    return btn
+
+
+def make_header(title: str, on_back, parent_layout):
+    """Header bar with a back button. Returns (its layout, title label)."""
+    header = QFrame()
+    header.setObjectName("headerBar")
+    layout = QHBoxLayout(header)
+    layout.setContentsMargins(12, 4, 12, 4)
+    layout.addWidget(make_icon_button(Icons.BACK, "backBtn", 22, on_back))
+    label = QLabel(title)
+    label.setObjectName("headerTitle")
+    layout.addWidget(label, stretch=1)
+    parent_layout.addWidget(header)
+    return layout, label
+
+
+def make_scroll_list(parent_layout, spacing: int = 2, margin: int = 0):
+    """Touch-scrolling list filling the page. Returns (scroll area, layout)."""
+    scroll = make_touch_scroll_area()
+    content = QWidget()
+    layout = QVBoxLayout(content)
+    layout.setContentsMargins(0, margin, 0, margin)
+    layout.setSpacing(spacing)
+    layout.addStretch()
+    scroll.setWidget(content)
+    parent_layout.addWidget(scroll, stretch=1)
+    return scroll, layout
+
+
+def clear_layout(layout):
+    while layout.count() > 0:
+        widget = layout.takeAt(0).widget()
+        if widget:
+            widget.deleteLater()
+
+
+def make_placeholder(text: str) -> QLabel:
+    """What an empty list shows instead of rows."""
+    label = QLabel(text)
+    label.setObjectName("noDepartureLabel")
+    label.setAlignment(Qt.AlignCenter)
+    return label
+
+
+def set_status_text(label: QLabel, text: str, error: bool = False):
+    """Errors must stand out from the dim routine status text."""
+    label.setText(text)
+    label.setStyleSheet(
+        f"color: {THEME_COLORS[get_theme()]['countdown_imminent']};" if error else "")
+
+
+def make_line_badge(text: str, bg: str, fg: str, width: int, font_px: int,
+                    padding_px: int) -> QLabel:
+    """Coloured line number. Colours are hex without '#', possibly empty."""
+    badge = QLabel(text)
+    badge.setAlignment(Qt.AlignCenter)
+    badge.setFixedWidth(width)
+    badge.setStyleSheet(
+        f"background-color: #{bg or 'FFFFFF'}; color: #{fg or '000000'}; "
+        f"border-radius: 6px; padding: {padding_px}px 8px; "
+        f"font-size: {font_px}px; font-weight: bold;")
+    return badge
 
 
 # ─── Touch helpers ───────────────────────────────────────────────────────────
@@ -84,6 +168,3 @@ class TappableFrame(QFrame):
             self.style().polish(self)
         except RuntimeError:
             pass  # widget was deleted (page rebuilt) before the timer fired
-
-
-# ─── DepartureCard ───────────────────────────────────────────────────────────

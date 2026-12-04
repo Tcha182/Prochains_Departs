@@ -11,14 +11,17 @@ from typing import List, Optional
 
 log = logging.getLogger("departs.models")
 
-FAVOURITES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "favourites.json")
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+FAVOURITES_PATH = os.path.join(APP_DIR, "favourites.json")
+SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
+ENV_PATH = os.path.join(APP_DIR, ".env")
 
 
 def normalize(text: str) -> str:
     """Strip accents, collapse dashes/apostrophes/brackets to spaces, lowercase."""
     text = unicodedata.normalize("NFD", text)
     text = "".join(c for c in text if unicodedata.category(c) != "Mn")
-    text = re.sub(r"[-''\s<>()]+", " ", text)
+    text = re.sub(r"[-'\u2018\u2019\s<>()]+", " ", text)
     return text.strip().lower()
 
 
@@ -104,6 +107,22 @@ class Radiator:
     room: str = ""                 # Home Assistant area, "" if none
 
 
+def _write_atomic(path: str, text: str, mode: int = 0o666) -> None:
+    """Replace a file in one step, so a power cut leaves the old content or
+    the new one. A full or read-only disk is logged, not raised: the app
+    keeps running on what it has in memory."""
+    tmp_path = path + ".tmp"
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except OSError:
+        log.exception("could not save %s", os.path.basename(path))
+
+
 def _set_aside_corrupt(path: str) -> None:
     """Keep an unreadable file instead of letting the next save overwrite it,
     so the favourites can still be recovered by hand."""
@@ -134,11 +153,9 @@ def load_favourites() -> List[Favourite]:
 
 
 def save_favourites(favourites: List[Favourite]) -> None:
-    """Save favourites to JSON file (atomic write)."""
-    tmp_path = FAVOURITES_PATH + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump([asdict(fav) for fav in favourites], f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, FAVOURITES_PATH)
+    """Save favourites to JSON file."""
+    _write_atomic(FAVOURITES_PATH, json.dumps(
+        [asdict(fav) for fav in favourites], ensure_ascii=False, indent=2))
 
 
 # ─── App Settings ─────────────────────────────────────────────────────────────
@@ -149,38 +166,46 @@ class AppSettings:
     sleep_delay_minutes: int = 10  # 0 = disabled
     evening_brightness: int = 50   # % of full backlight in the evening; 100 = no dimming
 
-SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
-
 
 def load_settings() -> AppSettings:
-    """Load app settings from JSON file, with graceful fallback to defaults."""
-    if not os.path.exists(SETTINGS_PATH):
-        return AppSettings()
+    """Load app settings from JSON file. Anything unreadable or invalid
+    falls back to its default: a bad file must never stop the app."""
     try:
         with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return AppSettings(**{k: v for k, v in data.items() if k in AppSettings.__dataclass_fields__})
-    except (OSError, json.JSONDecodeError, TypeError, AttributeError):
+    except (OSError, ValueError):
         return AppSettings()
+    settings = AppSettings()
+    if not isinstance(data, dict):
+        return settings
+    for name, default in asdict(settings).items():
+        value = data.get(name)
+        if type(value) is type(default):
+            setattr(settings, name, value)
+    if settings.theme not in ("dark", "light"):
+        settings.theme = AppSettings.theme
+    return settings
 
 
 def save_settings(settings: AppSettings) -> None:
-    """Save app settings to JSON file (atomic write)."""
-    tmp_path = SETTINGS_PATH + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(asdict(settings), f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, SETTINGS_PATH)
+    """Save app settings to JSON file."""
+    _write_atomic(SETTINGS_PATH,
+                  json.dumps(asdict(settings), ensure_ascii=False, indent=2))
 
 
-def save_api_token(token: str) -> None:
-    """Write API token to .env file and update runtime variable."""
-    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-    tmp_path = env_path + ".tmp"
+def save_api_token(token: str) -> str:
+    """Write the API token to .env, keeping its other lines (HA_URL...).
+    Returns the token as saved."""
     token = "".join(token.split())  # a stray newline would corrupt the file
+    try:
+        with open(ENV_PATH, "r", encoding="utf-8", errors="replace") as f:
+            others = [line for line in f.read().splitlines()
+                      if not re.match(r"\s*(export\s+)?API_TOKEN\s*=", line)]
+    except FileNotFoundError:
+        others = []
+    except OSError:
+        log.exception("could not read .env, API token not saved")
+        return token
     # Owner-only: the token is a secret (no-op on Windows).
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(f"API_TOKEN={token}\n")
-    os.replace(tmp_path, env_path)
-    from api import set_api_token
-    set_api_token(token)
+    _write_atomic(ENV_PATH, "\n".join([f"API_TOKEN={token}", *others]) + "\n", 0o600)
+    return token

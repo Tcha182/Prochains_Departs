@@ -2,19 +2,30 @@
 
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtWidgets import (
-    QWidget, QFrame, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit,
+    QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit,
     QStackedWidget,
 )
 
+from api import app_version, get_api_token
 from styles import THEME_COLORS, get_theme, Icons, icon_font
-from widgets.common import TappableFrame, make_touch_scroll_area
+from widgets.common import (
+    TappableFrame, clear_layout, make_header, make_icon_button, make_page,
+    make_placeholder, make_scroll_list,
+)
 
 
 SLEEP_OPTIONS = [5, 10, 30, 0]  # 0 = disabled
-WIFI_CONNECTED_COLOR = "#2ea043"
 SLEEP_LABELS = {5: "5 min", 10: "10 min", 30: "30 min", 0: "Désactivé"}
 DIM_OPTIONS = [100, 50, 25]  # evening backlight, % of full
 DIM_LABELS = {100: "Désactivé", 50: "50 %", 25: "25 %"}
+THEME_LABELS = {"dark": "Sombre", "light": "Clair"}
+WIFI_CONNECTED_COLOR = "#2ea043"
+
+
+def _next_option(options: list, current):
+    """The option after `current`, back to the first one at the end."""
+    i = options.index(current) if current in options else -1
+    return options[(i + 1) % len(options)]
 
 
 class SettingsScreen(QWidget):
@@ -36,6 +47,8 @@ class SettingsScreen(QWidget):
         self._sleep = current_sleep
         self._dim = current_dim
         self._update_in_progress = False
+        self._wifi_error = False  # set by show_wifi_error, consumed by the results
+        self._selected_ssid = ""
         self._setup_ui()
 
     def _setup_ui(self):
@@ -53,28 +66,9 @@ class SettingsScreen(QWidget):
     # ── Page 0: Main settings ──
 
     def _build_main_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        # Header
-        header = QFrame()
-        header.setObjectName("headerBar")
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(12, 4, 12, 4)
-
-        back_btn = QPushButton(Icons.BACK)
-        back_btn.setObjectName("backBtn")
-        back_btn.setFont(icon_font(22))
-        back_btn.clicked.connect(self.back_to_home.emit)
-        h_layout.addWidget(back_btn)
-
-        title = QLabel("Paramètres")
-        title.setObjectName("headerTitle")
-        h_layout.addWidget(title, stretch=1)
-
-        layout.addWidget(header)
+        make_header("Paramètres", self.back_to_home.emit, layout)
 
         # Settings rows
         content = QWidget()
@@ -97,8 +91,7 @@ class SettingsScreen(QWidget):
         content_layout.addWidget(api_row)
 
         # Theme row
-        theme_label = "Sombre" if self._theme == "dark" else "Clair"
-        self.theme_row = self._make_settings_row("Thème", theme_label)
+        self.theme_row = self._make_settings_row("Thème", THEME_LABELS[self._theme])
         self.theme_row.tapped.connect(self._toggle_theme)
         content_layout.addWidget(self.theme_row)
 
@@ -122,7 +115,6 @@ class SettingsScreen(QWidget):
 
         # Which code is actually running — the first thing to check when
         # the kiosk misbehaves ("did last night's update land?").
-        from api import app_version
         version = app_version()
         if version:
             version_label = QLabel(f"Version {version}")
@@ -133,7 +125,7 @@ class SettingsScreen(QWidget):
 
         self.stack.addWidget(page)
 
-    def _make_settings_row(self, label_text, value_text, value_is_icon=False):
+    def _make_settings_row(self, label_text, value_text):
         row = TappableFrame()
         row.setObjectName("settingsRow")
         r_layout = QHBoxLayout(row)
@@ -145,7 +137,7 @@ class SettingsScreen(QWidget):
 
         value = QLabel(value_text)
         value.setObjectName("settingsValue")
-        if value_is_icon or value_text in (Icons.CHEVRON_RIGHT,):
+        if value_text == Icons.CHEVRON_RIGHT:
             value.setFont(icon_font(18))
         r_layout.addWidget(value)
 
@@ -154,25 +146,16 @@ class SettingsScreen(QWidget):
 
     def _toggle_theme(self):
         self._theme = "light" if self._theme == "dark" else "dark"
-        label = "Sombre" if self._theme == "dark" else "Clair"
-        self.theme_row._value_label.setText(label)
+        self.theme_row._value_label.setText(THEME_LABELS[self._theme])
         self.theme_changed.emit(self._theme)
 
     def _cycle_sleep(self):
-        try:
-            idx = SLEEP_OPTIONS.index(self._sleep)
-        except ValueError:
-            idx = -1
-        self._sleep = SLEEP_OPTIONS[(idx + 1) % len(SLEEP_OPTIONS)]
-        self.sleep_row._value_label.setText(SLEEP_LABELS.get(self._sleep, f"{self._sleep} min"))
+        self._sleep = _next_option(SLEEP_OPTIONS, self._sleep)
+        self.sleep_row._value_label.setText(SLEEP_LABELS[self._sleep])
         self.sleep_delay_changed.emit(self._sleep)
 
     def _cycle_dim(self):
-        try:
-            idx = DIM_OPTIONS.index(self._dim)
-        except ValueError:
-            idx = -1
-        self._dim = DIM_OPTIONS[(idx + 1) % len(DIM_OPTIONS)]
+        self._dim = _next_option(DIM_OPTIONS, self._dim)
         self.dim_row._value_label.setText(DIM_LABELS[self._dim])
         self.evening_brightness_changed.emit(self._dim)
 
@@ -203,9 +186,11 @@ class SettingsScreen(QWidget):
         self.wifi_row_status.setText(text)
         self.wifi_row_status.setStyleSheet(f"color: {color};" if color else "")
 
+    def _show_main(self):
+        self.stack.setCurrentIndex(0)
+
     def _open_wifi(self):
-        self.wifi_status.setText("Recherche...")
-        self.wifi_scan_requested.emit()
+        self._on_scan_pressed()
         self.stack.setCurrentIndex(1)
 
     def _open_api(self):
@@ -215,34 +200,11 @@ class SettingsScreen(QWidget):
     # ── Page 1: WiFi ──
 
     def _build_wifi_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        # Header
-        header = QFrame()
-        header.setObjectName("headerBar")
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(12, 4, 12, 4)
-
-        back_btn = QPushButton(Icons.BACK)
-        back_btn.setObjectName("backBtn")
-        back_btn.setFont(icon_font(22))
-        back_btn.clicked.connect(lambda: self.stack.setCurrentIndex(0))
-        h_layout.addWidget(back_btn)
-
-        title = QLabel("WiFi")
-        title.setObjectName("headerTitle")
-        h_layout.addWidget(title, stretch=1)
-
-        scan_btn = QPushButton(Icons.REFRESH)
-        scan_btn.setObjectName("headerBtn")
-        scan_btn.setFont(icon_font(20))
-        scan_btn.clicked.connect(self._on_scan_pressed)
-        h_layout.addWidget(scan_btn)
-
-        layout.addWidget(header)
+        h_layout, _title = make_header("WiFi", self._show_main, layout)
+        h_layout.addWidget(make_icon_button(
+            Icons.REFRESH, "headerBtn", 20, self._on_scan_pressed))
 
         # Status
         self.wifi_status = QLabel("")
@@ -265,17 +227,7 @@ class SettingsScreen(QWidget):
         self.wifi_pw_bar.hide()
         layout.addWidget(self.wifi_pw_bar)
 
-        # Scroll area for networks
-        scroll = make_touch_scroll_area()
-        self.wifi_list_widget = QWidget()
-        self.wifi_list_layout = QVBoxLayout(self.wifi_list_widget)
-        self.wifi_list_layout.setContentsMargins(0, 4, 0, 4)
-        self.wifi_list_layout.setSpacing(2)
-        self.wifi_list_layout.addStretch()
-        scroll.setWidget(self.wifi_list_widget)
-        layout.addWidget(scroll, stretch=1)
-
-        self._selected_ssid = ""
+        _scroll, self.wifi_list_layout = make_scroll_list(layout, margin=4)
         self.stack.addWidget(page)
 
     def _on_scan_pressed(self):
@@ -289,20 +241,27 @@ class SettingsScreen(QWidget):
             self.wifi_status.setText("Connexion...")
             self.wifi_connect_requested.emit(self._selected_ssid, self.wifi_pw_input.text())
 
+    def show_wifi_error(self, message: str):
+        """Called just before the (empty) results of a scan that failed."""
+        self._wifi_error = True
+        self.wifi_status.setText(message)
+
     def on_wifi_scan_results(self, networks: list):
         """Called from main window when scan results arrive."""
+        clear_layout(self.wifi_list_layout)
+        if self._wifi_error:
+            # The scan failed: that says nothing about the networks.
+            self._wifi_error = False
+            self.wifi_list_layout.addStretch()
+            return
         current = next((n["ssid"] for n in networks if n["in_use"]), "")
         self.wifi_status.setText(f"Connecté à {current}" if current
                                  else "Non connecté - choisissez un réseau")
-        if networks and networks[0]["signal"] > 0 or current:
+        if networks:
             self.set_wifi_status(True, current)
-        self._clear_layout(self.wifi_list_layout)
 
         if not networks:
-            lbl = QLabel("Aucun réseau trouvé")
-            lbl.setObjectName("noDepartureLabel")
-            lbl.setAlignment(Qt.AlignCenter)
-            self.wifi_list_layout.addWidget(lbl)
+            self.wifi_list_layout.addWidget(make_placeholder("Aucun réseau trouvé"))
             self.wifi_list_layout.addStretch()
             return
 
@@ -339,9 +298,7 @@ class SettingsScreen(QWidget):
             signal_label.setObjectName("wifiSignal")
             item_layout.addWidget(signal_label)
 
-            # Only make tappable if it's a real network (not the "non disponible" placeholder)
-            if net["signal"] > 0 or net["in_use"]:
-                item.tapped.connect(lambda n=net: self._on_wifi_selected(n))
+            item.tapped.connect(lambda n=net: self._on_wifi_selected(n))
 
             self.wifi_list_layout.addWidget(item)
 
@@ -370,28 +327,9 @@ class SettingsScreen(QWidget):
     # ── Page 2: API key ──
 
     def _build_api_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        # Header
-        header = QFrame()
-        header.setObjectName("headerBar")
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(12, 4, 12, 4)
-
-        back_btn = QPushButton(Icons.BACK)
-        back_btn.setObjectName("backBtn")
-        back_btn.setFont(icon_font(22))
-        back_btn.clicked.connect(lambda: self.stack.setCurrentIndex(0))
-        h_layout.addWidget(back_btn)
-
-        title = QLabel("Clé API")
-        title.setObjectName("headerTitle")
-        h_layout.addWidget(title, stretch=1)
-
-        layout.addWidget(header)
+        make_header("Clé API", self._show_main, layout)
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
@@ -429,7 +367,6 @@ class SettingsScreen(QWidget):
 
     def _mask_token(self):
         """Mask the current API token for display."""
-        from api import get_api_token
         token = get_api_token()
         if not token or token == "your-api-token-here":
             return "Non configuré"
@@ -446,26 +383,3 @@ class SettingsScreen(QWidget):
         if len(token) <= 8:
             return "\u2022" * len(token)
         return token[:4] + "\u2022\u2022\u2022\u2022" + token[-4:]
-
-    def update_theme(self, theme: str):
-        """Update internal theme state for the toggle label."""
-        self._theme = theme
-        label = "Sombre" if theme == "dark" else "Clair"
-        self.theme_row._value_label.setText(label)
-
-    def update_sleep(self, minutes: int):
-        """Update internal sleep state."""
-        self._sleep = minutes
-        self.sleep_row._value_label.setText(SLEEP_LABELS.get(minutes, f"{minutes} min"))
-
-    # ── Helpers ──
-
-    def _clear_layout(self, layout):
-        while layout.count() > 0:
-            item = layout.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.deleteLater()
-
-
-# ─── SearchScreen ────────────────────────────────────────────────────────────

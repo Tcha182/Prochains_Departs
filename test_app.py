@@ -9,7 +9,6 @@ import json
 import os
 import sys
 import time
-import tempfile
 from unittest.mock import patch, MagicMock
 from datetime import datetime, timezone, timedelta
 
@@ -28,7 +27,7 @@ gc.disable()
 
 from models import (
     Favourite, Departure, LineAtStop, StopOnLine,
-    load_favourites, save_favourites, FAVOURITES_PATH,
+    load_favourites, save_favourites,
 )
 from api import (
     DepartureWorker, LineSearchWorker, StopsOnLineWorker,
@@ -36,7 +35,6 @@ from api import (
     start_worker, TrafficWorker,
 )
 from widgets import DepartureCard, FavouriteGroup, HomeScreen, SearchScreen
-from styles import DARK_THEME
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -911,20 +909,17 @@ class TestFavouriteGroup:
     def test_header_text(self, sample_favourite):
         group = FavouriteGroup(sample_favourite, [])
         # Find the header label
-        header_layout = group.layout().itemAt(0).layout()
-        header_label = header_layout.itemAt(0).widget()
+        header_label = group.layout().itemAt(0).layout().itemAt(0).widget()
         assert "Pavillon Halevy" in header_label.text()
         assert "Saint-Germain" in header_label.text()
 
     def test_no_delete_button_in_normal_mode(self, sample_favourite):
         group = FavouriteGroup(sample_favourite, [], edit_mode=False)
-        header_layout = group.layout().itemAt(0).layout()
         # Should only have the label (1 item)
         assert group.delete_btn is None
 
     def test_delete_button_in_edit_mode(self, sample_favourite):
         group = FavouriteGroup(sample_favourite, [], edit_mode=True)
-        header_layout = group.layout().itemAt(0).layout()
         # Should have label + delete button (2 items)
         assert group.delete_btn is not None
 
@@ -933,7 +928,6 @@ class TestFavouriteGroup:
         emitted = []
         group.delete_requested.connect(lambda fav: emitted.append(fav))
         # Click the delete button
-        header_layout = group.layout().itemAt(0).layout()
         del_btn = group.delete_btn
         del_btn.click()
         assert len(emitted) == 1
@@ -986,14 +980,12 @@ class TestHomeScreen:
         # Normal mode - no delete buttons
         home.populate([sample_favourite], dep_map)
         group = home.groups[0]
-        header_layout = group.layout().itemAt(0).layout()
         assert group.delete_btn is None
 
         # Enable edit mode and repopulate
         home.edit_mode = True
         home.populate([sample_favourite], dep_map)
         group = home.groups[0]
-        header_layout = group.layout().itemAt(0).layout()
         assert group.delete_btn is not None
 
     def test_add_signal(self):
@@ -1449,7 +1441,6 @@ class TestMainWindow:
         # Normal mode: no delete buttons
         assert w.home.edit_mode is False
         group = w.home.groups[0]
-        header_layout = group.layout().itemAt(0).layout()
         assert group.delete_btn is None
 
         # Toggle edit mode via button
@@ -1460,7 +1451,6 @@ class TestMainWindow:
         assert w.home.edit_mode is True
         assert len(w.home.groups) == 1
         group = w.home.groups[0]
-        header_layout = group.layout().itemAt(0).layout()
         assert group.delete_btn is not None
         w.close()
 
@@ -1623,8 +1613,7 @@ class TestEdgeCases:
     def test_special_characters_in_stop_name(self):
         fav = Favourite("1", "Gare de Bois-d'Arcy <RER>", "L1", "Bus")
         group = FavouriteGroup(fav, [])
-        header_layout = group.layout().itemAt(0).layout()
-        header_label = header_layout.itemAt(0).widget()
+        header_label = group.layout().itemAt(0).layout().itemAt(0).widget()
         assert "Bois-d'Arcy" in header_label.text()
 
     def test_countdown_negative_eta(self):
@@ -3499,3 +3488,220 @@ class TestMainWindowHeating:
             assert not w.heating_timer.isActive()
             w._wake_up()
         w.close()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# REVIEW FIXES (2026-12)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class TestStorageRobustness:
+    @pytest.mark.parametrize("content", [
+        b"\xff\xfe\x00", b"[]", b"null", b"{",
+        b'{"theme": "foo", "sleep_delay_minutes": "x", "evening_brightness": null}'])
+    def test_bad_settings_fall_back_to_defaults(self, tmp_path, content):
+        from models import AppSettings, load_settings
+        path = tmp_path / "settings.json"
+        path.write_bytes(content)
+        with patch("models.SETTINGS_PATH", str(path)):
+            assert load_settings() == AppSettings()
+
+    def test_valid_settings_are_kept(self, tmp_path):
+        from models import AppSettings, load_settings, save_settings
+        wanted = AppSettings("light", 0, 25)
+        with patch("models.SETTINGS_PATH", str(tmp_path / "settings.json")):
+            save_settings(wanted)
+            assert load_settings() == wanted
+
+    def test_saving_the_token_keeps_the_rest_of_env(self, tmp_path):
+        from models import save_api_token
+        path = tmp_path / ".env"
+        path.write_text("HA_URL=http://ha:8123\nAPI_TOKEN=old\nHA_TOKEN=secret\n")
+        with patch("models.ENV_PATH", str(path)):
+            assert save_api_token(" new\n") == "new"
+        assert path.read_text().split() == [
+            "API_TOKEN=new", "HA_URL=http://ha:8123", "HA_TOKEN=secret"]
+
+    def test_failed_save_does_not_raise(self, tmp_path, sample_favourite):
+        with patch("models.FAVOURITES_PATH", str(tmp_path / "missing" / "f.json")):
+            save_favourites([sample_favourite])
+
+    def test_typographic_apostrophe(self):
+        from models import normalize
+        assert normalize("Porte d\u2019Orléans") == normalize("Porte d'Orléans")
+
+
+class TestOddDepartureData:
+    def _run(self, payloads, favs):
+        def fake_get(url, headers=None, params=None, timeout=None):
+            stop = params["MonitoringRef"].split(":")[3]
+            return MagicMock(json=lambda: payloads[stop])
+        worker, got, errors = DepartureWorker(favs), [], []
+        worker.finished.connect(got.append)
+        worker.error.connect(errors.append)
+        with patch("api.requests.get", side_effect=fake_get):
+            worker.run()
+        return got[0], errors
+
+    def _siri(self, visits):
+        return {"Siri": {"ServiceDelivery": {
+            "ResponseTimestamp": "2026-12-01T08:00:00Z",
+            "StopMonitoringDelivery": [{"MonitoredStopVisit": visits}]}}}
+
+    def _visit(self, at):
+        return {"MonitoredVehicleJourney": {
+            "LineRef": None, "DirectionRef": None,
+            "DestinationName": [{"value": "Terminus"}],
+            "MonitoredCall": {"ExpectedDepartureTime": at}}}
+
+    def test_one_bad_stop_does_not_cost_the_others(self):
+        good = Favourite("1", "A", "L1", "1")
+        bad = Favourite("2", "B", "L2", "2")
+        results, errors = self._run(
+            {"1": self._siri([self._visit("2026-12-01T08:05:00Z")]),
+             "2": self._siri(["not a visit"])}, [good, bad])
+        assert list(results) == [good.key] and len(results[good.key]) == 1
+        assert len(errors) == 1
+
+    def test_departures_without_a_time_go_last(self):
+        fav = Favourite("1", "A", "L1", "1")
+        results, _ = self._run({"1": self._siri(
+            [self._visit(None), self._visit("2026-12-01T08:05:00Z")])}, [fav])
+        assert [d.eta_seconds for d in results[fav.key]] == [300, 0]
+
+
+class TestSearchSteps:
+    LINE_A = LineAtStop("A", "A", route_id="IDFM:A")
+    LINE_B = LineAtStop("B", "B", route_id="IDFM:B")
+
+    @patch("main.load_favourites", return_value=[])
+    def test_answer_to_an_earlier_step_is_dropped(self, mock_load):
+        from main import MainWindow
+        w = MainWindow()
+        with patch.object(w, "_launch_worker") as launch:
+            w.search._on_line_selected(self.LINE_A)
+            w.search._on_line_selected(self.LINE_B)
+            (_, results_a), (_, results_b) = [c[0] for c in launch.call_args_list]
+            error_a = launch.call_args_list[0][1]["on_error"]
+            error_a("Erreur réseau")
+            results_a([StopOnLine("stop of A")])
+            assert w.search._all_stops == [] and not w.search._had_error
+            results_b([StopOnLine("stop of B")])
+            assert [s.stop_name for s in w.search._all_stops] == ["stop of B"]
+            # An answer arriving after "back" is dropped too
+            w.search._go_back()
+            results_b([])
+            assert len(w.search._all_stops) == 1
+        w.close()
+
+    def test_error_of_the_current_step_stays_on_screen(self):
+        s = SearchScreen()
+        s._on_line_selected(self.LINE_A)
+        s.show_error("Erreur réseau")
+        s.on_stop_results([])
+        assert s.stop_loading.text() == "Erreur réseau"
+
+    def test_clearing_the_fields_is_not_typing(self):
+        s = SearchScreen()
+        s.search_input.setText("ab")
+        s.reset()
+        assert not s._debounce_timer.isActive()
+        s.search_input.setText("ab")
+        s.stop_search_input.setText("mairie")
+        s._on_mode_selected("bus")
+        assert not s._debounce_timer.isActive()
+        assert not s._stop_debounce_timer.isActive()
+
+
+class TestWiFiScanFailure:
+    @patch("api.subprocess.run")
+    def test_failed_scan_is_an_error_not_an_empty_list(self, mock_run):
+        from api import WiFiScanWorker
+        from widgets import SettingsScreen
+        mock_run.return_value = MagicMock(stdout="", stderr="boom", returncode=1)
+        screen, worker = SettingsScreen(), WiFiScanWorker()
+        screen.set_wifi_status(True, "Box")
+        worker.error.connect(screen.show_wifi_error)
+        worker.finished.connect(screen.on_wifi_scan_results)
+        worker.run()
+        assert screen.wifi_status.text() == "Échec de la recherche WiFi"
+        assert screen.wifi_row_status.text() == "Connecté · Box"
+
+    @patch("api.subprocess.run")
+    def test_access_point_in_use_wins_over_a_stronger_one(self, mock_run):
+        from api import WiFiScanWorker
+        mock_run.return_value = MagicMock(
+            stdout=" :Box:80:WPA2\n*:Box:60:WPA2\n", returncode=0)
+        worker, got = WiFiScanWorker(), []
+        worker.finished.connect(got.append)
+        worker.run()
+        assert [(n["signal"], n["in_use"]) for n in got[0]] == [(60, True)]
+
+
+class TestMainWindowReview:
+    @patch("main.load_favourites")
+    @patch("main.save_favourites")
+    def test_move_keeps_departures_on_screen(self, mock_save, mock_load):
+        from main import MainWindow
+        a, b = Favourite("1", "A", "L1", "1"), Favourite("2", "B", "L2", "2")
+        mock_load.return_value = [a, b]
+        w = MainWindow()
+        w.departure_map = {a.key: [], b.key: []}
+        w._move_favourite(b, -1)
+        assert set(w.departure_map) == {a.key, b.key}
+        w.close()
+
+    @patch("main.load_favourites", return_value=[])
+    def test_settings_left_alone_returns_to_departures(self, mock_load):
+        from main import MainWindow, SETTINGS_PAGE, HOME_PAGE, IDLE_RETURN_S
+        w = MainWindow()
+        with patch.object(w, "_launch_worker"), \
+                patch.object(MainWindow, "_is_nocturnal", return_value=False):
+            w._show_settings()
+            w._on_countdown_tick()
+            assert w.stack.currentIndex() == SETTINGS_PAGE
+            w._last_interaction_time = time.monotonic() - IDLE_RETURN_S - 1
+            w._on_countdown_tick()
+            assert w.stack.currentIndex() == HOME_PAGE
+        w.close()
+
+    @patch("main.load_favourites", return_value=[])
+    @patch("main.save_api_token", side_effect=lambda token: token)
+    def test_new_api_key_is_used_at_once(self, mock_save, mock_load):
+        from main import MainWindow
+        w = MainWindow()
+        with patch("main.set_api_token") as set_token, \
+                patch.object(w, "_refresh_departures") as refresh:
+            w._on_api_token_saved("abc")
+        set_token.assert_called_once_with("abc")
+        refresh.assert_called_once_with(force=True)
+        w.close()
+
+    def test_uncaught_exception_is_logged_and_restarts(self):
+        import main
+        with patch.object(main.log, "critical") as critical, \
+                patch.object(main, "QApplication") as app:
+            main.log_uncaught(ValueError, ValueError("x"), None)
+        critical.assert_called_once()
+        app.instance().exit.assert_called_once_with(1)
+
+    def test_keyboard_ok_releases_the_field(self):
+        from PyQt5.QtWidgets import QLineEdit
+        from widgets import VirtualKeyboard
+        keyboard, field = VirtualKeyboard(), MagicMock(spec=QLineEdit)
+        keyboard.set_target(field)
+        keyboard._on_key("OK")
+        field.clearFocus.assert_called_once()
+
+    def test_first_of_the_month(self):
+        home = HomeScreen()
+        home.update_clock(datetime(2026, 12, 1, 8, 0))
+        assert home.header_date.text() == "mardi 1er décembre"
+
+    def test_switching_off_cancels_a_pending_target(self):
+        card = RadiatorCard(make_radiator())
+        sent = []
+        card.temperature_requested.connect(lambda *a: sent.append(a))
+        card._step(1)
+        card.set_mode("off")
+        card._send_temperature()
+        assert sent == []

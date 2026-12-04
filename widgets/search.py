@@ -2,13 +2,16 @@
 
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtWidgets import (
-    QWidget, QFrame, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit,
+    QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit,
     QStackedWidget, QGridLayout,
 )
 
 from models import Favourite, LineAtStop, StopOnLine, normalize, is_same_place
 from styles import Icons, icon_font
-from widgets.common import TappableFrame, make_touch_scroll_area
+from widgets.common import (
+    TappableFrame, clear_layout, make_header, make_line_badge, make_page,
+    make_placeholder, make_scroll_list,
+)
 
 
 TRANSPORT_MODES = [
@@ -19,6 +22,7 @@ TRANSPORT_MODES = [
 ]
 
 TRANSPORT_MODE_LABELS = {mode: label for label, mode, _icon in TRANSPORT_MODES}
+
 
 class SearchScreen(QWidget):
     """Two flows to add a favourite:
@@ -61,6 +65,9 @@ class SearchScreen(QWidget):
         self._stop_debounce_timer.timeout.connect(self._do_stop_search)
         self._stop_search_id = 0
         self._had_error = False  # set by show_error, consumed by the next results handler
+        # Identifies the latest stops / directions / lines-at-stop request:
+        # an answer to an earlier one must not land on the current step.
+        self.step_request_id = 0
         self._setup_ui()
 
     def _setup_ui(self):
@@ -84,27 +91,19 @@ class SearchScreen(QWidget):
         self._nav_history.append(self.stack.currentIndex())
         self.stack.setCurrentIndex(index)
 
-    def _make_header(self, title_text, parent_layout):
-        header = QFrame()
-        header.setObjectName("headerBar")
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(12, 4, 12, 4)
-
-        back_btn = QPushButton(Icons.BACK)
-        back_btn.setObjectName("backBtn")
-        back_btn.setFont(icon_font(22))
-        back_btn.clicked.connect(self._go_back)
-        h_layout.addWidget(back_btn)
-
-        title = QLabel(title_text)
-        title.setObjectName("headerTitle")
-        h_layout.addWidget(title, stretch=1)
-
-        parent_layout.addWidget(header)
-        return header
+    def _new_step_request(self):
+        self.step_request_id += 1
+        self._had_error = False
 
     def _go_back(self):
         idx = self.stack.currentIndex()
+        # Whatever the page being left was waiting for is no longer wanted.
+        self._new_step_request()
+        if idx == 1:
+            self._debounce_timer.stop()
+            self._search_id += 1
+        elif idx == 4:
+            self._stop_search_id += 1
         if idx == 0:
             self.back_to_home.emit()
         elif self._nav_history:
@@ -115,12 +114,9 @@ class SearchScreen(QWidget):
     # ── Step 1: Transport type ──
 
     def _build_mode_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        self._make_header("Ajouter un arrêt", layout)
+        make_header("Ajouter un arrêt", self._go_back, layout)
 
         # Stop-first flow: search a stop by name
         input_container = QWidget()
@@ -171,23 +167,25 @@ class SearchScreen(QWidget):
         self.selected_mode = mode
         self.line_loading.setText("Chargement...")
         self.search_input.clear()
-        self._clear_layout(self.line_results_layout)
+        # After clear(), which counts as typing; and a stop name still being
+        # typed must not take over the page.
+        self._debounce_timer.stop()
+        self._stop_debounce_timer.stop()
+        clear_layout(self.line_results_layout)
         self.line_step_title.setText(TRANSPORT_MODE_LABELS.get(mode, mode))
         self._navigate(1)
         # Load all lines for this mode immediately (new id: any typed search
         # still in flight is now stale)
         self._search_id += 1
+        self._had_error = False
         self.line_search_requested.emit("", mode)
 
     # ── Step 2: Line search ──
 
     def _build_line_search_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        self._make_header("Chercher une ligne", layout)
+        make_header("Chercher une ligne", self._go_back, layout)
 
         self.line_step_title = QLabel("")
         self.line_step_title.setObjectName("stepTitle")
@@ -207,14 +205,7 @@ class SearchScreen(QWidget):
         self.line_loading.setObjectName("loadingLabel")
         layout.addWidget(self.line_loading)
 
-        scroll = make_touch_scroll_area()
-        self.line_results_widget = QWidget()
-        self.line_results_layout = QVBoxLayout(self.line_results_widget)
-        self.line_results_layout.setContentsMargins(0, 0, 0, 0)
-        self.line_results_layout.setSpacing(2)
-        self.line_results_layout.addStretch()
-        scroll.setWidget(self.line_results_widget)
-        layout.addWidget(scroll, stretch=1)
+        _scroll, self.line_results_layout = make_scroll_list(layout)
 
         self.stack.addWidget(page)
 
@@ -224,6 +215,7 @@ class SearchScreen(QWidget):
 
     def _do_search(self):
         self._search_id += 1
+        self._had_error = False
         query = self.search_input.text().strip()
         self.line_loading.setText("Recherche...")
         self.line_search_requested.emit(query, self.selected_mode)
@@ -237,13 +229,10 @@ class SearchScreen(QWidget):
             self._had_error = False
             return
         self.line_loading.setText("")
-        self._clear_layout(self.line_results_layout)
+        clear_layout(self.line_results_layout)
 
         if not lines:
-            lbl = QLabel("Aucun résultat")
-            lbl.setObjectName("noDepartureLabel")
-            lbl.setAlignment(Qt.AlignCenter)
-            self.line_results_layout.addWidget(lbl)
+            self.line_results_layout.addWidget(make_placeholder("Aucun résultat"))
             self.line_results_layout.addStretch()
             return
 
@@ -260,15 +249,8 @@ class SearchScreen(QWidget):
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(10, 6, 10, 6)
 
-        badge = QLabel(line.line_name)
-        badge.setFixedWidth(60)
-        badge.setAlignment(Qt.AlignCenter)
-        bg = line.line_color or "FFFFFF"
-        fg = line.line_text_color or "000000"
-        badge.setStyleSheet(
-            f"background-color: #{bg}; color: #{fg}; "
-            f"border-radius: 6px; padding: 4px 8px; font-weight: bold; font-size: 14px;"
-        )
+        badge = make_line_badge(line.line_name, line.line_color, line.line_text_color,
+                                width=60, font_px=14, padding_px=4)
         row_layout.addWidget(badge)
 
         name_label = QLabel(f"{line.line_name} - {line.mode}" if line.mode else line.line_name)
@@ -283,20 +265,19 @@ class SearchScreen(QWidget):
         self.stop_loading.setText("Chargement des arrêts...")
         self._all_stops = []
         self.stop_filter_input.clear()
-        self._clear_layout(self.stop_results_layout)
+        clear_layout(self.stop_results_layout)
         self.stop_step_title.setText(f"Arrêts - {line.line_name}")
+        self._debounce_timer.stop()
+        self._new_step_request()
         self.stops_on_line_requested.emit(line.route_id)
         self._navigate(2)
 
     # ── Step 3: Stop selection ──
 
     def _build_stop_selection_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        self._make_header("Choisir un arrêt", layout)
+        make_header("Choisir un arrêt", self._go_back, layout)
 
         step_title = QLabel("")
         step_title.setObjectName("stepTitle")
@@ -317,14 +298,7 @@ class SearchScreen(QWidget):
         self.stop_loading.setObjectName("loadingLabel")
         layout.addWidget(self.stop_loading)
 
-        scroll = make_touch_scroll_area()
-        self.stop_results_widget = QWidget()
-        self.stop_results_layout = QVBoxLayout(self.stop_results_widget)
-        self.stop_results_layout.setContentsMargins(0, 0, 0, 0)
-        self.stop_results_layout.setSpacing(2)
-        self.stop_results_layout.addStretch()
-        scroll.setWidget(self.stop_results_widget)
-        layout.addWidget(scroll, stretch=1)
+        _scroll, self.stop_results_layout = make_scroll_list(layout)
 
         self.stack.addWidget(page)
 
@@ -341,15 +315,12 @@ class SearchScreen(QWidget):
         self._display_filtered_stops()
 
     def _display_filtered_stops(self):
-        self._clear_layout(self.stop_results_layout)
+        clear_layout(self.stop_results_layout)
         query = normalize(self.stop_filter_input.text())
         filtered = [s for s in self._all_stops if query in normalize(s.stop_name)] if query else self._all_stops
 
         if not filtered:
-            lbl = QLabel("Aucun arrêt trouvé")
-            lbl.setObjectName("noDepartureLabel")
-            lbl.setAlignment(Qt.AlignCenter)
-            self.stop_results_layout.addWidget(lbl)
+            self.stop_results_layout.addWidget(make_placeholder("Aucun arrêt trouvé"))
             self.stop_results_layout.addStretch()
             return
 
@@ -371,23 +342,21 @@ class SearchScreen(QWidget):
         self._resolved_stop_area_id = ""
         self._resolved_stop_name = ""
         self.dir_loading.setText("Chargement des directions...")
-        self._clear_layout(self.dir_results_layout)
+        clear_layout(self.dir_results_layout)
         self.dir_step_title.setText(
             f"{stop.stop_name} - {self.selected_line.line_name}"
             if self.selected_line else stop.stop_name
         )
+        self._new_step_request()
         self.resolve_and_probe_requested.emit(stop.stop_id, self.selected_line.line_id)
         self._navigate(3)
 
     # ── Step 4: Direction selection ──
 
     def _build_direction_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        self._make_header("Choisir une direction", layout)
+        make_header("Choisir une direction", self._go_back, layout)
 
         self.dir_step_title = QLabel("")
         self.dir_step_title.setObjectName("stepTitle")
@@ -397,14 +366,7 @@ class SearchScreen(QWidget):
         self.dir_loading.setObjectName("loadingLabel")
         layout.addWidget(self.dir_loading)
 
-        scroll = make_touch_scroll_area()
-        self.dir_results_widget = QWidget()
-        self.dir_results_layout = QVBoxLayout(self.dir_results_widget)
-        self.dir_results_layout.setContentsMargins(0, 0, 0, 0)
-        self.dir_results_layout.setSpacing(2)
-        self.dir_results_layout.addStretch()
-        scroll.setWidget(self.dir_results_widget)
-        layout.addWidget(scroll, stretch=1)
+        _scroll, self.dir_results_layout = make_scroll_list(layout)
 
         self.stack.addWidget(page)
 
@@ -420,13 +382,10 @@ class SearchScreen(QWidget):
         self.dir_loading.setText("")
         self._resolved_stop_area_id = stop_area_id
         self._resolved_stop_name = stop_name
-        self._clear_layout(self.dir_results_layout)
+        clear_layout(self.dir_results_layout)
 
         if not stop_area_id:
-            lbl = QLabel("Erreur de résolution")
-            lbl.setObjectName("noDepartureLabel")
-            lbl.setAlignment(Qt.AlignCenter)
-            self.dir_results_layout.addWidget(lbl)
+            self.dir_results_layout.addWidget(make_placeholder("Erreur de résolution"))
             self.dir_results_layout.addStretch()
             return
 
@@ -439,10 +398,7 @@ class SearchScreen(QWidget):
             ]
 
         if not directions:
-            lbl = QLabel("Aucune direction disponible")
-            lbl.setObjectName("noDepartureLabel")
-            lbl.setAlignment(Qt.AlignCenter)
-            self.dir_results_layout.addWidget(lbl)
+            self.dir_results_layout.addWidget(make_placeholder("Aucune direction disponible"))
 
             btn = QPushButton("Ajouter sans filtrer la direction")
             btn.setObjectName("addFavBtn")
@@ -466,35 +422,22 @@ class SearchScreen(QWidget):
     # ── Stop-first flow: pages 4 and 5 ──
 
     def _build_stop_search_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        self._make_header("Choisir un arrêt", layout)
+        make_header("Choisir un arrêt", self._go_back, layout)
 
         self.stop_search_loading = QLabel("")
         self.stop_search_loading.setObjectName("loadingLabel")
         layout.addWidget(self.stop_search_loading)
 
-        scroll = make_touch_scroll_area()
-        self.stop_search_results_widget = QWidget()
-        self.stop_search_results_layout = QVBoxLayout(self.stop_search_results_widget)
-        self.stop_search_results_layout.setContentsMargins(0, 0, 0, 0)
-        self.stop_search_results_layout.setSpacing(2)
-        self.stop_search_results_layout.addStretch()
-        scroll.setWidget(self.stop_search_results_widget)
-        layout.addWidget(scroll, stretch=1)
+        _scroll, self.stop_search_results_layout = make_scroll_list(layout)
 
         self.stack.addWidget(page)
 
     def _build_lines_at_stop_page(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        page, layout = make_page()
 
-        self._make_header("Choisir une ligne", layout)
+        make_header("Choisir une ligne", self._go_back, layout)
 
         self.lines_at_stop_title = QLabel("")
         self.lines_at_stop_title.setObjectName("stepTitle")
@@ -504,14 +447,7 @@ class SearchScreen(QWidget):
         self.lines_at_stop_loading.setObjectName("loadingLabel")
         layout.addWidget(self.lines_at_stop_loading)
 
-        scroll = make_touch_scroll_area()
-        self.lines_at_stop_widget = QWidget()
-        self.lines_at_stop_layout = QVBoxLayout(self.lines_at_stop_widget)
-        self.lines_at_stop_layout.setContentsMargins(0, 0, 0, 0)
-        self.lines_at_stop_layout.setSpacing(2)
-        self.lines_at_stop_layout.addStretch()
-        scroll.setWidget(self.lines_at_stop_widget)
-        layout.addWidget(scroll, stretch=1)
+        _scroll, self.lines_at_stop_layout = make_scroll_list(layout)
 
         self.stack.addWidget(page)
 
@@ -525,8 +461,9 @@ class SearchScreen(QWidget):
         if len(query) < 2:
             return
         self._stop_search_id += 1
+        self._had_error = False
         self.stop_search_loading.setText("Recherche...")
-        self._clear_layout(self.stop_search_results_layout)
+        clear_layout(self.stop_search_results_layout)
         self._navigate(4)
         self.stop_area_search_requested.emit(query, self._stop_search_id)
 
@@ -538,13 +475,10 @@ class SearchScreen(QWidget):
             self._had_error = False
             return
         self.stop_search_loading.setText("")
-        self._clear_layout(self.stop_search_results_layout)
+        clear_layout(self.stop_search_results_layout)
 
         if not matches:
-            lbl = QLabel("Aucun arrêt trouvé")
-            lbl.setObjectName("noDepartureLabel")
-            lbl.setAlignment(Qt.AlignCenter)
-            self.stop_search_results_layout.addWidget(lbl)
+            self.stop_search_results_layout.addWidget(make_placeholder("Aucun arrêt trouvé"))
             self.stop_search_results_layout.addStretch()
             return
 
@@ -561,8 +495,9 @@ class SearchScreen(QWidget):
         self.lines_at_stop_title.setText(
             f"{match.stop_name} ({match.town})" if match.town else match.stop_name)
         self.lines_at_stop_loading.setText("Chargement des lignes...")
-        self._clear_layout(self.lines_at_stop_layout)
+        clear_layout(self.lines_at_stop_layout)
         self._navigate(5)
+        self._new_step_request()
         self.line_details_requested.emit(list(match.routes.keys()))
 
     def on_lines_at_stop_results(self, lines: list):
@@ -571,13 +506,10 @@ class SearchScreen(QWidget):
             self._had_error = False
             return
         self.lines_at_stop_loading.setText("")
-        self._clear_layout(self.lines_at_stop_layout)
+        clear_layout(self.lines_at_stop_layout)
 
         if not lines:
-            lbl = QLabel("Aucune ligne trouvée")
-            lbl.setObjectName("noDepartureLabel")
-            lbl.setAlignment(Qt.AlignCenter)
-            self.lines_at_stop_layout.addWidget(lbl)
+            self.lines_at_stop_layout.addWidget(make_placeholder("Aucune ligne trouvée"))
             self.lines_at_stop_layout.addStretch()
             return
 
@@ -655,13 +587,6 @@ class SearchScreen(QWidget):
         frame.tapped.connect(lambda: on_click(True))
         return frame
 
-    def _clear_layout(self, layout):
-        while layout.count() > 0:
-            item = layout.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.deleteLater()
-
     def reset(self):
         """Reset the search screen back to step 1."""
         self.selected_mode = ""
@@ -672,23 +597,23 @@ class SearchScreen(QWidget):
         self._resolved_stop_area_id = ""
         self._resolved_stop_name = ""
         self._nav_history.clear()
-        self._had_error = False
-        self._debounce_timer.stop()
-        self._stop_debounce_timer.stop()
+        self._new_step_request()
         self.search_input.clear()
         self.stop_filter_input.clear()
         self.stop_search_input.clear()
-        self._clear_layout(self.line_results_layout)
-        self._clear_layout(self.stop_results_layout)
-        self._clear_layout(self.dir_results_layout)
-        self._clear_layout(self.stop_search_results_layout)
-        self._clear_layout(self.lines_at_stop_layout)
+        self._search_id += 1
+        self._stop_search_id += 1
+        # After the clear() calls, which count as typing
+        self._debounce_timer.stop()
+        self._stop_debounce_timer.stop()
+        clear_layout(self.line_results_layout)
+        clear_layout(self.stop_results_layout)
+        clear_layout(self.dir_results_layout)
+        clear_layout(self.stop_search_results_layout)
+        clear_layout(self.lines_at_stop_layout)
         self.line_loading.setText("")
         self.stop_loading.setText("")
         self.dir_loading.setText("")
         self.stop_search_loading.setText("")
         self.lines_at_stop_loading.setText("")
         self.stack.setCurrentIndex(0)
-
-
-# ─── Virtual Keyboard ──────────────────────────────────────────────────────

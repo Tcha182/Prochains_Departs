@@ -12,8 +12,10 @@ from PyQt5.QtWidgets import (
 
 import ha
 from models import Radiator
-from styles import THEME_COLORS, get_theme, Icons, icon_font
-from widgets.common import make_touch_scroll_area
+from styles import THEME_COLORS, get_theme, Icons
+from widgets.common import (
+    make_header, make_icon_button, make_scroll_list, set_status_text,
+)
 
 
 # Modes offered on the card, in tap order. "auto" is the valve following
@@ -291,7 +293,10 @@ class RadiatorCard(QFrame):
         self._mode_timer.start()
 
     def _send_temperature(self):
-        if self._target is not None and self._target != self.radiator.target_temp:
+        # Switched off right after a −/+ tap: the target must not follow the
+        # "off" and wake the valve up.
+        if (self._mode != "off" and self._target is not None
+                and self._target != self.radiator.target_temp):
             self.temperature_requested.emit(self.radiator.entity_id, self._target)
 
     def _send_mode(self):
@@ -428,27 +433,9 @@ class HeatingScreen(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        header = QFrame()
-        header.setObjectName("headerBar")
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(12, 4, 12, 4)
-
-        back_btn = QPushButton(Icons.BACK)
-        back_btn.setObjectName("backBtn")
-        back_btn.setFont(icon_font(22))
-        back_btn.clicked.connect(self._on_back)
-        h_layout.addWidget(back_btn)
-
-        self.title_label = QLabel("Chauffage")
-        self.title_label.setObjectName("headerTitle")
-        h_layout.addWidget(self.title_label, stretch=1)
-
-        refresh_btn = QPushButton(Icons.REFRESH)
-        refresh_btn.setObjectName("headerBtn")
-        refresh_btn.setFont(icon_font(20))
-        refresh_btn.clicked.connect(self.refresh_requested.emit)
-        h_layout.addWidget(refresh_btn)
-        layout.addWidget(header)
+        h_layout, self.title_label = make_header("Chauffage", self._on_back, layout)
+        h_layout.addWidget(make_icon_button(
+            Icons.REFRESH, "headerBtn", 20, self.refresh_requested.emit))
 
         # Shown instead of the cards while there is nothing to control yet.
         self.message_label = QLabel("")
@@ -457,24 +444,9 @@ class HeatingScreen(QWidget):
         self.message_label.setWordWrap(True)
         layout.addWidget(self.message_label, stretch=1)
 
-        self.rooms_scroll = make_touch_scroll_area()
-        self.rooms_content = QWidget()
-        self.rooms_layout = QVBoxLayout(self.rooms_content)
-        self.rooms_layout.setContentsMargins(0, 6, 0, 6)
-        self.rooms_layout.setSpacing(6)
-        self.rooms_layout.addStretch()
-        self.rooms_scroll.setWidget(self.rooms_content)
-        layout.addWidget(self.rooms_scroll, stretch=1)
+        self.rooms_scroll, self.rooms_layout = make_scroll_list(layout, 6, 6)
         self.rooms_scroll.hide()
-
-        self.scroll = make_touch_scroll_area()
-        self.scroll_content = QWidget()
-        self.scroll_layout = QVBoxLayout(self.scroll_content)
-        self.scroll_layout.setContentsMargins(0, 6, 0, 6)
-        self.scroll_layout.setSpacing(6)
-        self.scroll_layout.addStretch()
-        self.scroll.setWidget(self.scroll_content)
-        layout.addWidget(self.scroll, stretch=1)
+        self.scroll, self.scroll_layout = make_scroll_list(layout, 6, 6)
         self.scroll.hide()
 
         status_bar = QFrame()
@@ -627,7 +599,4 @@ class HeatingScreen(QWidget):
         self._groups = []
 
     def _set_status(self, text: str, error: bool = False):
-        self.status_label.setText(text)
-        self.status_label.setStyleSheet(
-            f"color: {THEME_COLORS[get_theme()]['countdown_imminent']};"
-            if error else "")
+        set_status_text(self.status_label, text, error)
