@@ -12,9 +12,10 @@ from PyQt5.QtWidgets import (
 
 import ha
 from models import Radiator
-from styles import THEME_COLORS, get_theme, Icons
+from styles import Icons, set_state
 from widgets.common import (
-    make_header, make_icon_button, make_scroll_list, set_status_text,
+    make_header, make_icon_button, make_scroll_list, make_status_bar,
+    set_status_text,
 )
 
 
@@ -121,9 +122,7 @@ class RoomButton(QPushButton):
         self.info_label.setText(room_summary(radiators))
         heating = any(r.available and r.heating and r.mode != "off"
                       for r in radiators)
-        self.info_label.setStyleSheet(
-            f"color: {THEME_COLORS[get_theme()]['heating_active']};"
-            if heating else "")
+        set_state(self.info_label, "heating" if heating else "")
 
 
 class RadiatorCard(QFrame):
@@ -205,7 +204,7 @@ class RadiatorCard(QFrame):
         """A command failed: show Home Assistant's value at the next refresh."""
         self._hold_until = 0.0
 
-    def _modes(self) -> list:
+    def available_modes(self) -> list:
         return [m for m in MODE_CYCLE if m in self.radiator.modes]
 
     def _render(self):
@@ -223,12 +222,10 @@ class RadiatorCard(QFrame):
             info = "  ·  ".join(parts)
         self.info_label.setText(info)
         heating_now = r.available and r.heating and self._mode != "off"
-        self.info_label.setStyleSheet(
-            f"color: {THEME_COLORS[get_theme()]['heating_active']};"
-            if heating_now else "")
+        set_state(self.info_label, "heating" if heating_now else "")
 
         self.mode_btn.setText(MODE_LABELS.get(self._mode, self._mode or "—"))
-        self.mode_btn.setEnabled(r.available and len(self._modes()) > 1)
+        self.mode_btn.setEnabled(r.available and len(self.available_modes()) > 1)
 
         adjustable = self.adjustable
         self.target_label.setText(
@@ -270,7 +267,7 @@ class RadiatorCard(QFrame):
         self._temp_timer.start()
 
     def _cycle_mode(self):
-        modes = self._modes()
+        modes = self.available_modes()
         if len(modes) < 2:
             return
         i = modes.index(self._mode) if self._mode in modes else -1
@@ -278,7 +275,7 @@ class RadiatorCard(QFrame):
 
     def set_mode(self, mode: str):
         if (not self.radiator.available or mode == self._mode
-                or mode not in self._modes()):
+                or mode not in self.available_modes()):
             return
         self._mode = mode
         if self._mode != "off" and self._target is None:
@@ -345,7 +342,7 @@ class RoomCard(QFrame):
 
     def _switchable(self) -> list:
         return [c for c in self.members
-                if c.radiator.available and len(c._modes()) > 1]
+                if c.radiator.available and len(c.available_modes()) > 1]
 
     def _targets(self) -> list:
         return [c.target for c in self.members if c.adjustable]
@@ -373,7 +370,7 @@ class RoomCard(QFrame):
         else:
             text = f"{format_temp(targets[0])}°"
         self.target_label.setText(text)
-        self.target_label.setStyleSheet("font-size: 21px;" if mixed else "")
+        set_state(self.target_label, "range" if mixed else "")
         self.target_label.setEnabled(bool(targets))
         adjustable = [c for c in self.members if c.adjustable]
         self.minus_btn.setEnabled(mixed or any(
@@ -396,7 +393,7 @@ class RoomCard(QFrame):
 
     def _cycle_mode(self):
         cards = self._switchable()
-        modes = [m for m in MODE_CYCLE if any(m in c._modes() for c in cards)]
+        modes = [m for m in MODE_CYCLE if any(m in c.available_modes() for c in cards)]
         if not modes:
             return
         current = {c.mode for c in cards}
@@ -435,7 +432,7 @@ class HeatingScreen(QWidget):
 
         h_layout, self.title_label = make_header("Chauffage", self._on_back, layout)
         h_layout.addWidget(make_icon_button(
-            Icons.REFRESH, "headerBtn", 20, self.refresh_requested.emit))
+            Icons.REFRESH, "headerBtn", 26, self.refresh_requested.emit))
 
         # Shown instead of the cards while there is nothing to control yet.
         self.message_label = QLabel("")
@@ -449,14 +446,7 @@ class HeatingScreen(QWidget):
         self.scroll, self.scroll_layout = make_scroll_list(layout, 6, 6)
         self.scroll.hide()
 
-        status_bar = QFrame()
-        status_bar.setObjectName("statusBar")
-        status_layout = QHBoxLayout(status_bar)
-        status_layout.setContentsMargins(8, 0, 8, 0)
-        self.status_label = QLabel("")
-        self.status_label.setObjectName("statusLabel")
-        status_layout.addWidget(self.status_label, stretch=1)
-        layout.addWidget(status_bar)
+        _bar, self.status_label = make_status_bar(layout)
 
     # ── Display ──
 
@@ -468,18 +458,21 @@ class HeatingScreen(QWidget):
         else:
             self._show_message("Chargement...")
 
-    def set_state(self, status: str, radiators: list, detail: str = ""):
-        """Apply the result of a HeatingWorker."""
-        if status == ha.OK and radiators:
+    def show_radiators(self, radiators: list):
+        """What Home Assistant answered."""
+        if radiators:
             self._show_radiators(radiators)
             self._set_status(f"Mis à jour à {datetime.now().strftime('%H:%M')}")
-        elif status == ha.OK:
+        else:
             self._show_message(
                 "Aucun radiateur pour l'instant\n\n"
                 "Ajoutez vos têtes thermostatiques dans Home Assistant,\n"
                 "depuis un téléphone ou un ordinateur :\n"
                 f"{ha.setup_url()}")
-        elif status == ha.ONBOARDING:
+
+    def show_error(self, status: str, detail: str = ""):
+        """Why Home Assistant gave no answer: one of ha's statuses."""
+        if status == ha.ONBOARDING:
             self._show_message(
                 "Home Assistant est installé\n\n"
                 "Créez votre compte depuis un téléphone\n"

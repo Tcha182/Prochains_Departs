@@ -2,10 +2,9 @@
 
 import os
 
-from PyQt5.QtGui import QFont, QFontDatabase
+from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtWidgets import QApplication
 
-_current_theme = "dark"
 _icon_font_family = ""
 
 
@@ -29,6 +28,8 @@ class Icons:
     ARROW_UP = "\ue5d8"     # arrow_upward
     ARROW_DOWN = "\ue5db"   # arrow_downward
     THERMOSTAT = "\uf076"   # thermostat
+    VISIBILITY = "\ue8f4"   # visibility
+    ADD = "\ue145"          # add
 
 
 def load_icon_font():
@@ -44,10 +45,12 @@ def load_icon_font():
     return _icon_font_family
 
 
-def icon_font(size: int = 20) -> QFont:
-    """Return a QFont for Material Icons at the given pixel size."""
-    f = QFont(_icon_font_family, size)
-    return f
+def icon_style(px: int) -> str:
+    """Style for a widget showing an icon. It has to be a stylesheet: the
+    application-wide one sets a font on every widget, which wins over
+    setFont() and left icons tiny, or drawn from some other font."""
+    return f"font-family: '{_icon_font_family}'; font-size: {px}px; font-weight: normal;"
+
 
 # ─── Stylesheet: one template, filled from the palette of each theme ─────────
 
@@ -74,6 +77,9 @@ _PALETTE = {
     "amber": ("#d29922", "#9a6700"),
     "traffic_text": ("#f0b72f", "#7d4e00"),
     "traffic_bg": ("#2d2410", "#fff8c5"),
+    "gone": ("#f85149", "#cf222e"),
+    "heating": ("#f0883e", "#bc4c00"),
+    "connected": ("#3fb950", "#1a7f37"),
 }
 
 _QSS = """
@@ -108,6 +114,10 @@ QWidget {
     font-size: 20px;
     font-weight: bold;
 }
+#headerBtn[state="active"] {
+    background-color: %(border)s;
+    color: %(strong)s;
+}
 #headerBtn:pressed {
     background-color: %(border)s;
     color: %(strong)s;
@@ -122,8 +132,31 @@ QWidget {
     padding: 0 8px;
 }
 #statusLabel {
-    color: %(dim)s;
-    font-size: 11px;
+    color: %(muted)s;
+    font-size: 13px;
+}
+#statusLabel[state="error"] {
+    color: %(amber)s;
+}
+
+/* ── Undo bar ── */
+#undoBar {
+    background-color: %(panel)s;
+    border-top: 1px solid %(border)s;
+}
+#undoLabel {
+    background-color: transparent;
+    font-size: 15px;
+}
+#undoBtn {
+    background-color: %(button)s;
+    border: 1px solid %(border)s;
+    border-radius: 8px;
+    color: %(accent)s;
+    font-size: 16px;
+    font-weight: bold;
+    min-height: 44px;
+    padding: 0 20px;
 }
 
 /* ── Scroll area ── */
@@ -158,28 +191,24 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     border: none;
     border-top: 1px solid %(separator)s;
     border-radius: 0;
-    padding: 8px 8px 4px 8px;
     margin: 0 4px;
 }
 #staleLabel {
     color: %(amber)s;
-    font-size: 12px;
-    padding: 0 0 4px 0;
+    font-size: 14px;
 }
 #trafficLabel {
     color: %(traffic_text)s;
     background-color: %(traffic_bg)s;
     border-radius: 6px;
-    font-size: 12px;
+    font-size: 14px;
     padding: 4px 6px;
 }
 #moveBtn {
     background-color: %(border)s;
     border: none;
-    border-radius: 6px;
+    border-radius: 8px;
     color: %(text)s;
-    min-width: 36px;
-    min-height: 32px;
 }
 #moveBtn:disabled {
     color: %(move_disabled)s;
@@ -194,62 +223,43 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     font-size: 14px;
 }
 #groupHeader {
-    color: %(muted)s;
-    font-size: 13px;
+    color: %(strong)s;
+    font-size: 17px;
     font-weight: bold;
-    padding: 0 0 4px 0;
 }
 #deleteBtn {
     background-color: %(red)s;
     border: none;
-    border-radius: 6px;
+    border-radius: 8px;
     color: white;
-    min-width: 36px;
-    min-height: 28px;
-    max-width: 36px;
-    max-height: 28px;
-    font-size: 14px;
-    font-weight: bold;
 }
 #deleteBtn:pressed {
     background-color: %(red_pressed)s;
 }
 
 /* ── Departure card ── */
-#departureCard {
-    background-color: transparent;
-    border-radius: 0;
-    padding: 4px 8px;
-    margin: 0;
-}
-#lineBadge {
-    border-radius: 6px;
-    padding: 2px 8px;
-    font-size: 15px;
-    font-weight: bold;
-    min-width: 48px;
-    max-height: 28px;
-    qproperty-alignment: AlignCenter;
-}
 #destinationLabel {
     color: %(text)s;
-    font-size: 13px;
-    font-weight: bold;
+    font-size: 16px;
 }
-#statusLabel2 {
-    color: %(dim)s;
-    font-size: 11px;
+#departureStatus {
+    color: %(muted)s;
+    font-size: 15px;
 }
 #countdownLabel {
     color: %(text)s;
-    font-size: 22px;
+    font-size: 26px;
     font-weight: bold;
-    qproperty-alignment: AlignRight;
+}
+#countdownLabel[state="imminent"] {
+    color: %(amber)s;
+}
+#countdownLabel[state="gone"] {
+    color: %(gone)s;
 }
 #clockLabel {
-    color: %(dim)s;
-    font-size: 11px;
-    qproperty-alignment: AlignRight;
+    color: %(muted)s;
+    font-size: 18px;
 }
 
 /* ── Empty state ── */
@@ -261,8 +271,8 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 
 /* ── No departure label ── */
 #noDepartureLabel {
-    color: %(dim)s;
-    font-size: 12px;
+    color: %(muted)s;
+    font-size: 15px;
     font-style: italic;
     padding: 4px 0;
 }
@@ -280,6 +290,16 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 #searchInput:focus {
     border-color: %(accent)s;
 }
+#searchField {
+    background-color: %(bg)s;
+    border: 1px solid %(border)s;
+    border-radius: 8px;
+    min-height: 48px;
+}
+#searchFieldText {
+    color: %(muted)s;
+    font-size: 16px;
+}
 #resultItem {
     background-color: transparent;
     border: 1px solid %(border)s;
@@ -290,12 +310,12 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 }
 #resultTitle {
     color: %(text)s;
-    font-size: 14px;
+    font-size: 16px;
     font-weight: bold;
 }
 #resultSubtitle {
     color: %(muted)s;
-    font-size: 12px;
+    font-size: 13px;
 }
 
 /* ── Mode selection buttons ── */
@@ -342,6 +362,16 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 }
 #addFavBtn:pressed {
     background-color: %(green_pressed)s;
+}
+
+#retryBtn {
+    background-color: %(button)s;
+    border: 1px solid %(border)s;
+    border-radius: 8px;
+    font-size: 16px;
+    font-weight: bold;
+    min-height: 48px;
+    padding: 0 28px;
 }
 
 /* ── Direction choice buttons ── */
@@ -421,6 +451,12 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     margin: 2px 8px;
     min-height: 40px;
 }
+#settingsValue[state="ok"], #wifiSignal[state="ok"] {
+    color: %(connected)s;
+}
+#settingsValue[state="error"] {
+    color: %(amber)s;
+}
 #wifiSignal {
     color: %(muted)s;
     font-size: 12px;
@@ -487,10 +523,16 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
     color: %(muted)s;
     font-size: 14px;
 }
+#radiatorInfo[state="heating"] {
+    color: %(heating)s;
+}
 #radiatorTarget {
     color: %(text)s;
     font-size: 32px;
     font-weight: bold;
+}
+#radiatorTarget[state="range"] {
+    font-size: 21px;
 }
 #radiatorTarget:disabled {
     color: %(faint)s;
@@ -558,37 +600,18 @@ def build_qss(theme: str) -> str:
     return _QSS % {token: colors[column] for token, colors in _PALETTE.items()}
 
 
-# ─── Theme colors for inline style overrides ─────────────────────────────────
-
-THEME_COLORS = {
-    "dark": {
-        "countdown_normal": "#e6edf3",
-        "countdown_imminent": "#d29922",
-        "countdown_departed": "#f85149",
-        "edit_active_bg": "#30363d",
-        "edit_active_fg": "#f0f6fc",
-        "heating_active": "#f0883e",
-    },
-    "light": {
-        "countdown_normal": "#1f2328",
-        "countdown_imminent": "#9a6700",
-        "countdown_departed": "#cf222e",
-        "edit_active_bg": "#d0d7de",
-        "edit_active_fg": "#1f2328",
-        "heating_active": "#bc4c00",
-    },
-}
-
-
-def get_theme() -> str:
-    """Return the current theme name."""
-    return _current_theme
-
-
 def set_theme(name: str) -> None:
-    """Apply a theme QSS to the application."""
-    global _current_theme
-    _current_theme = name
+    """Apply a theme to the whole application."""
     app = QApplication.instance()
     if app:
         app.setStyleSheet(build_qss(name))
+
+
+def set_state(widget, state: str) -> None:
+    """Switch the variant of a widget's style ([state="..."] in the
+    stylesheet, "" for the normal one). Only touches it on a change:
+    restyling forces a relayout, which stutters scrolling on the Pi."""
+    if (widget.property("state") or "") != state:
+        widget.setProperty("state", state)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)

@@ -1,4 +1,4 @@
-"""Home Assistant client and workers for the heating screen.
+"""Home Assistant client for the heating screen.
 
 The radiators (Zigbee thermostatic valves) are driven by a Home Assistant
 instance running on the same Pi, installed as a container by pi-system.sh.
@@ -20,10 +20,9 @@ import threading
 import time
 
 import requests
-from PyQt5.QtCore import QObject, pyqtSignal
 from dotenv import load_dotenv
 
-from models import Radiator
+from models import Radiator, UserError, write_atomic
 
 log = logging.getLogger("departs.ha")
 
@@ -39,7 +38,6 @@ AUTH_PATH = os.path.join(APP_DIR, "ha_auth.json")
 REQUEST_TIMEOUT = (3, 10)  # (connect, read) seconds
 
 # Outcome of a request, as reported to the heating screen.
-OK = "ok"
 UNREACHABLE = "unreachable"  # not answering: still starting, or not installed
 ONBOARDING = "onboarding"    # running, but its owner account isn't created yet
 AUTH = "auth"                # it won't let the app sign in
@@ -71,7 +69,7 @@ def setup_url() -> str:
     return f"http://{host}:8123"
 
 
-class HAError(Exception):
+class HAError(UserError):
     def __init__(self, status: str, detail: str = ""):
         super().__init__(detail or status)
         self.status = status
@@ -121,15 +119,8 @@ def _load_refresh_token() -> str:
 
 
 def _save_refresh_token(token: str) -> None:
-    tmp_path = AUTH_PATH + ".tmp"
-    try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"url": HA_URL, "refresh_token": token}, f)
-        os.replace(tmp_path, AUTH_PATH)
-    except OSError as e:
-        # Not fatal: the app just signs in again after a restart.
-        log.warning("could not save Home Assistant token: %s", e)
+    # Failing to save is not fatal: the app signs in again after a restart.
+    write_atomic(AUTH_PATH, json.dumps({"url": HA_URL, "refresh_token": token}), 0o600)
 
 
 def _forget_refresh_token() -> None:
@@ -216,7 +207,8 @@ def _login() -> str:
     return token
 
 
-def _get_token() -> str:
+def get_token() -> str:
+    """A valid access token, signing in if needed. Also used by pi-system.sh."""
     if HA_TOKEN:
         return HA_TOKEN
     with _token_lock:
@@ -232,10 +224,10 @@ def _get_token() -> str:
 
 def _api(method: str, path: str, **kwargs):
     """Authenticated API call. Signs in again once if the token is refused."""
-    resp = _http(method, path, token=_get_token(), **kwargs)
+    resp = _http(method, path, token=get_token(), **kwargs)
     if resp.status_code == 401 and not HA_TOKEN:
         _forget_access_token()
-        resp = _http(method, path, token=_get_token(), **kwargs)
+        resp = _http(method, path, token=get_token(), **kwargs)
     if resp.status_code == 401:
         raise HAError(AUTH, "HTTP 401")
     if resp.status_code >= 400:
@@ -326,48 +318,10 @@ def set_hvac_mode(entity_id: str, mode: str) -> None:
          json={"entity_id": entity_id, "hvac_mode": mode})
 
 
-# ─── Workers ─────────────────────────────────────────────────────────────────
-
-class HeatingWorker(QObject):
-    """Fetches the radiators' current state."""
-
-    finished = pyqtSignal(str, list, str)  # status, [Radiator], detail
-
-    def run(self):
-        try:
-            self.finished.emit(OK, fetch_radiators(), "")
-        except HAError as e:
-            if e.status != UNREACHABLE:
-                log.warning("Home Assistant: %s (%s)", e.status, e.detail)
-            self.finished.emit(e.status, [], e.detail)
-        except Exception as e:
-            log.exception("unexpected error in HeatingWorker")
-            self.finished.emit(ERROR, [], str(e))
-
-
-class HeatingCommandWorker(QObject):
-    """Sends a new mode and/or target temperature to one radiator."""
-
-    finished = pyqtSignal(str, bool)  # entity_id, success
-
-    def __init__(self, entity_id: str, temperature: float = None,
-                 mode: str = None):
-        super().__init__()
-        self.entity_id = entity_id
-        self.temperature = temperature
-        self.mode = mode
-
-    def run(self):
-        try:
-            if self.mode is not None:
-                set_hvac_mode(self.entity_id, self.mode)
-            if self.temperature is not None:
-                set_temperature(self.entity_id, self.temperature)
-            self.finished.emit(self.entity_id, True)
-        except HAError as e:
-            log.warning("command to %s failed: %s (%s)",
-                        self.entity_id, e.status, e.detail)
-            self.finished.emit(self.entity_id, False)
-        except Exception:
-            log.exception("unexpected error in HeatingCommandWorker")
-            self.finished.emit(self.entity_id, False)
+def send_command(entity_id: str, mode: str = None, temperature: float = None) -> None:
+    """Set a radiator's mode and/or target. The mode goes first: a valve
+    switched back on picks its own target, which ours must then replace."""
+    if mode is not None:
+        set_hvac_mode(entity_id, mode)
+    if temperature is not None:
+        set_temperature(entity_id, temperature)

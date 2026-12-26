@@ -28,10 +28,14 @@ if (-not $bootDrive) {
 
 Write-Host "Found boot partition: $bootDrive" -ForegroundColor Green
 
-# Verify firstrun.sh exists (Imager creates it when you configure settings)
+# The settings chosen in Imager are in user-data (cloud-init: Imager 2,
+# Raspberry Pi OS Trixie) or in firstrun.sh (before that).
 $firstrunPath = "$bootDrive\firstrun.sh"
-if (-not (Test-Path $firstrunPath)) {
-    Write-Host "ERROR: firstrun.sh not found on boot partition." -ForegroundColor Red
+$userDataPath = "$bootDrive\user-data"
+$useCloudInit = (-not (Test-Path $firstrunPath)) -and (Test-Path $userDataPath) `
+    -and ([System.IO.File]::ReadAllText($userDataPath) -match '(?m)^(users|user|hostname):')
+if (-not $useCloudInit -and -not (Test-Path $firstrunPath)) {
+    Write-Host "ERROR: no Imager settings (user-data or firstrun.sh) on boot partition." -ForegroundColor Red
     Write-Host ""
     Write-Host "In Raspberry Pi Imager, click the settings icon and configure:" -ForegroundColor Yellow
     Write-Host "  - Username: pi" -ForegroundColor Yellow
@@ -55,6 +59,26 @@ if (-not (Test-Path $setupSrc)) {
 
 Copy-Item $setupSrc "$bootDrive\setup-pi.sh" -Force
 Write-Host "Copied setup-pi.sh to boot partition" -ForegroundColor Green
+
+if ($useCloudInit) {
+    # cloud-init runs these commands at the end of the first boot, once the
+    # user, SSH and WiFi are set up.
+    $command = "[bash, -c, 'bash /boot/firmware/setup-pi.sh && rm -f /boot/firmware/setup-pi.sh && reboot']"
+    $userData = [System.IO.File]::ReadAllText($userDataPath) -replace "`r`n", "`n"
+    if ($userData -match 'setup-pi\.sh') {
+        Write-Host "user-data already prepared" -ForegroundColor Yellow
+    } else {
+        if ($userData -match '(?m)^runcmd:[ \t]*\n([ \t]*)-') {
+            # Add ours at the end of Imager's own list, indented alike
+            $indent = $Matches[1]
+            $userData = $userData -replace '(?m)^(runcmd:[ \t]*\n(?:[ \t]*-.*\n?|[ \t]+.*\n?)+)', "`$1`n$indent- $command`n"
+        } else {
+            $userData = $userData.TrimEnd() + "`n`nruncmd:`n- $command`n"
+        }
+        [System.IO.File]::WriteAllText($userDataPath, $userData, [System.Text.UTF8Encoding]::new($false))
+        Write-Host "Added auto-setup to user-data (cloud-init)" -ForegroundColor Green
+    }
+} else {
 
 # Read firstrun.sh content
 $firstrun = [System.IO.File]::ReadAllText($firstrunPath)
@@ -108,13 +132,15 @@ if ($firstrun -match '(?m)^rm -f /boot') {
 $firstrun = $firstrun -replace "`r`n", "`n"
 [System.IO.File]::WriteAllText($firstrunPath, $firstrun, [System.Text.UTF8Encoding]::new($false))
 
+}
+
 Write-Host ""
 Write-Host "SD card is ready!" -ForegroundColor Green
 Write-Host ""
 Write-Host "Next steps:" -ForegroundColor Cyan
 Write-Host "  1. Safely eject the SD card"
 Write-Host "  2. Insert it into the Raspberry Pi and connect power"
-Write-Host "  3. Wait ~5 minutes (the Pi reboots twice during setup)"
+Write-Host "  3. Wait ~5 minutes (the Pi reboots during setup)"
 Write-Host "  4. The app starts automatically on the touchscreen"
 Write-Host "  5. Open Settings to enter your IDFM API token"
 Write-Host ""
