@@ -7,7 +7,7 @@ import time
 import re
 import unicodedata
 from dataclasses import dataclass, asdict, field
-from typing import List, Optional
+from typing import Optional
 
 log = logging.getLogger("departs.models")
 
@@ -25,11 +25,30 @@ def normalize(text: str) -> str:
     return text.strip().lower()
 
 
+# Words that don't tell two places apart: "Paris Gare de Lyon" and "Gare de
+# Lyon <RER>" are the same station.
+_FILLER_WORDS = {"gare", "rer", "metro", "tram", "tramway", "tgv",
+                 "a", "au", "aux", "d", "de", "des", "du", "en", "et",
+                 "l", "la", "le", "les", "sous", "sur"}
+
+
+def _place_words(name: str) -> list:
+    words = normalize(re.sub(r"\([^)]*\)", " ", name)).split() or normalize(name).split()
+    if len(words) > 1 and words[0] == "paris":
+        words = words[1:]
+    return [w for w in words if w not in _FILLER_WORDS] or words
+
+
 def is_same_place(a: str, b: str) -> bool:
-    """Check if two normalized place names refer to the same location."""
-    if not a or not b:
-        return False
-    return a in b or b in a
+    """Whether two stop names refer to the same place. One name merely
+    containing the other is not enough: a stop called "Mairie" is not
+    "Mairie de Montreuil"."""
+    words = _place_words(a)
+    return bool(words) and words == _place_words(b)
+
+
+class UserError(Exception):
+    """A failure whose message is meant to be shown on the screen."""
 
 
 @dataclass
@@ -42,6 +61,9 @@ class Favourite:
     line_text_color: str = "000000"
     direction: str = ""
     destination_name: str = ""
+    # What the header shows when following a whole direction rather than one
+    # destination, e.g. "Robinson, Saint-Rémy".
+    direction_label: str = ""
 
     @property
     def key(self) -> str:
@@ -56,14 +78,23 @@ class Favourite:
 @dataclass
 class Departure:
     line_name: str
-    line_id: str
     destination: str
     expected_iso: str
     departure_status: str = ""
     vehicle_at_stop: bool = False
     direction_ref: str = ""
-    fetch_timestamp: float = 0.0
+    # time.monotonic() at the fetch, and the wait from then. Not wall-clock:
+    # the Pi has no RTC, and its clock can jump by hours after boot.
+    fetched_at: float = 0.0
     eta_seconds: float = 0.0
+
+    @property
+    def cancelled(self) -> bool:
+        return self.departure_status == "cancelled"
+
+    def remaining(self) -> float:
+        """Seconds left before it leaves (negative once gone)."""
+        return self.eta_seconds - (time.monotonic() - self.fetched_at)
 
 
 @dataclass
@@ -73,7 +104,8 @@ class LineAtStop:
     mode: str = ""
     line_color: str = "FFFFFF"
     line_text_color: str = "000000"
-    route_id: str = ""
+    long_name: str = ""
+    network: str = ""
 
 
 @dataclass
@@ -107,7 +139,7 @@ class Radiator:
     room: str = ""                 # Home Assistant area, "" if none
 
 
-def _write_atomic(path: str, text: str, mode: int = 0o666) -> None:
+def write_atomic(path: str, text: str, mode: int = 0o666) -> None:
     """Replace a file in one step, so a power cut leaves the old content or
     the new one. A full or read-only disk is logged, not raised: the app
     keeps running on what it has in memory."""
@@ -134,7 +166,7 @@ def _set_aside_corrupt(path: str) -> None:
         log.exception("could not set aside unreadable %s", path)
 
 
-def load_favourites() -> List[Favourite]:
+def load_favourites() -> list[Favourite]:
     """Load favourites from JSON file."""
     if not os.path.exists(FAVOURITES_PATH):
         return []
@@ -152,9 +184,9 @@ def load_favourites() -> List[Favourite]:
         return []
 
 
-def save_favourites(favourites: List[Favourite]) -> None:
+def save_favourites(favourites: list[Favourite]) -> None:
     """Save favourites to JSON file."""
-    _write_atomic(FAVOURITES_PATH, json.dumps(
+    write_atomic(FAVOURITES_PATH, json.dumps(
         [asdict(fav) for fav in favourites], ensure_ascii=False, indent=2))
 
 
@@ -189,7 +221,7 @@ def load_settings() -> AppSettings:
 
 def save_settings(settings: AppSettings) -> None:
     """Save app settings to JSON file."""
-    _write_atomic(SETTINGS_PATH,
+    write_atomic(SETTINGS_PATH,
                   json.dumps(asdict(settings), ensure_ascii=False, indent=2))
 
 
@@ -207,5 +239,5 @@ def save_api_token(token: str) -> str:
         log.exception("could not read .env, API token not saved")
         return token
     # Owner-only: the token is a secret (no-op on Windows).
-    _write_atomic(ENV_PATH, "\n".join([f"API_TOKEN={token}", *others]) + "\n", 0o600)
+    write_atomic(ENV_PATH, "\n".join([f"API_TOKEN={token}", *others]) + "\n", 0o600)
     return token

@@ -1,16 +1,18 @@
 """Home screen: departure rows, favourite groups, sleep overlay."""
 
-import time
 from datetime import datetime
 
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer
 from PyQt5.QtWidgets import (
-    QWidget, QFrame, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QScroller,
+    QWidget, QFrame, QLabel, QVBoxLayout, QHBoxLayout, QPushButton,
 )
 
-from models import Favourite, Departure
-from styles import THEME_COLORS, get_theme, Icons, icon_font
-from widgets.common import make_line_badge, make_touch_scroll_area, set_status_text
+from models import Favourite, Departure, normalize
+from styles import Icons, set_state
+from widgets.common import (
+    make_header_bar, make_icon_button, make_icon_label, make_label,
+    make_line_badge, make_scroll_list, make_status_bar, set_status_text,
+)
 
 
 FRENCH_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi",
@@ -19,251 +21,211 @@ FRENCH_MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin",
                  "juillet", "août", "septembre", "octobre", "novembre",
                  "décembre"]
 
+STATUS_LABELS = {
+    "onTime": "À l'heure",
+    "delayed": "En retard",
+    "early": "En avance",
+    "cancelled": "",  # shown in place of the countdown instead
+    "noReport": "",
+    "arrived": "Arrivé",
+}
 
-class DepartureCard(QFrame):
-    """Single departure row with line badge, destination, countdown."""
 
-    def __init__(self, departure: Departure, line_color: str = "FFFFFF",
-                 line_text_color: str = "000000", badge_name: str = "",
-                 parent=None):
+def countdown(departure: Departure) -> tuple:
+    """(text, style state) of a departure's countdown."""
+    if departure.cancelled:
+        # No countdown for a train that won't come: it would read as one to
+        # catch.
+        return "Annulé", "gone"
+    if departure.eta_seconds <= 0:
+        return "--", ""  # no time announced
+    remaining = departure.remaining()
+    if remaining < -30:
+        return "Parti", "gone"
+    if remaining < 60:
+        return "< 1 min", "imminent"
+    # Round to whole seconds first so timer jitter can't flip e.g. 480.0s
+    # into "7 min" a tick early.
+    return f"{int(round(remaining)) // 60} min", ""
+
+
+def is_long_gone(departure: Departure) -> bool:
+    """Whether to drop the row, instead of keeping "Parti" around until the
+    next refresh."""
+    timed = departure.eta_seconds > 0 or departure.cancelled
+    return timed and departure.remaining() < -60
+
+
+class DepartureRow(QWidget):
+    """One departure: status (or destination), time, countdown. Reused from
+    one refresh to the next."""
+
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.setObjectName("departureCard")
-        self.departure = departure
-        self.fetch_timestamp = departure.fetch_timestamp
-        self.eta_seconds = departure.eta_seconds
-        self._countdown_shown = None  # (text, state, theme) of last render
+        self.departure = None
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 4, 6, 4)
-        layout.setSpacing(10)
+        layout.setContentsMargins(8, 0, 8, 0)
+        layout.setSpacing(12)
 
-        # Line badge — prefer badge_name (from favourite) over SIRI line_name
-        display_name = badge_name or departure.line_name or ""
-        self.badge = make_line_badge(display_name, line_color, line_text_color,
-                                     width=54, font_px=15, padding_px=2)
-        self.badge.setObjectName("lineBadge")
+        self.dest_label = make_label("", "destinationLabel")
+        layout.addWidget(self.dest_label)
+        self.status_label = make_label("", "departureStatus")
+        layout.addWidget(self.status_label)
+        layout.addStretch()
+        self.clock_label = make_label("", "clockLabel")
+        layout.addWidget(self.clock_label)
+        self.countdown_label = make_label("", "countdownLabel")
+        self.countdown_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.countdown_label.setMinimumWidth(116)
+        layout.addWidget(self.countdown_label)
 
-        # Middle: destination + status
-        mid = QVBoxLayout()
-        mid.setSpacing(1)
-        self.dest_label = QLabel(departure.destination)
-        self.dest_label.setObjectName("destinationLabel")
-        self.dest_label.setWordWrap(True)
-        mid.addWidget(self.dest_label)
-        if departure.departure_status == "cancelled":
-            font = self.dest_label.font()
-            font.setStrikeOut(True)
-            self.dest_label.setFont(font)
-
-        status_text = self._format_status(departure)
-        self.status_label = QLabel(status_text)
-        self.status_label.setObjectName("statusLabel2")
-        mid.addWidget(self.status_label)
-
-        # Right: countdown + clock
-        right = QVBoxLayout()
-        right.setSpacing(1)
-        right.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.countdown_label = QLabel("")
-        self.countdown_label.setObjectName("countdownLabel")
-        self.countdown_label.setMinimumWidth(80)
-        right.addWidget(self.countdown_label)
-
-        self.clock_label = QLabel("")
-        self.clock_label.setObjectName("clockLabel")
-        right.addWidget(self.clock_label)
-
-        # Format clock time — convert to local timezone
-        if departure.expected_iso:
-            try:
-                dt = datetime.fromisoformat(departure.expected_iso.replace("Z", "+00:00"))
-                local_dt = dt.astimezone()
-                self.clock_label.setText(local_dt.strftime("%H:%M"))
-            except (ValueError, TypeError):
-                self.clock_label.setText("")
-
-        layout.addWidget(self.badge)
-        layout.addLayout(mid, stretch=1)
-        layout.addLayout(right)
-
+    def show_departure(self, departure: Departure, header_destination: str):
+        self.departure = departure
+        # Nearly always what the group's header already says
+        same = normalize(departure.destination) == normalize(header_destination)
+        self.dest_label.setText(departure.destination)
+        self.dest_label.setVisible(not same)
+        font = self.dest_label.font()
+        font.setStrikeOut(departure.cancelled)
+        self.dest_label.setFont(font)
+        self.status_label.setText(
+            "À l'arrêt" if departure.vehicle_at_stop
+            else STATUS_LABELS.get(departure.departure_status, departure.departure_status))
+        self.clock_label.setText(self._clock_time(departure.expected_iso))
         self.update_countdown()
 
-    def _format_status(self, dep: Departure) -> str:
-        if dep.vehicle_at_stop:
-            return "À l'arrêt"
-        status_map = {
-            "onTime": "À l'heure",
-            "delayed": "En retard",
-            "early": "En avance",
-            "cancelled": "",  # shown in place of the countdown instead
-            "noReport": "",
-            "arrived": "Arrivé",
-        }
-        return status_map.get(dep.departure_status, dep.departure_status)
-
-    @property
-    def cancelled(self) -> bool:
-        return self.departure.departure_status == "cancelled"
+    @staticmethod
+    def _clock_time(iso: str) -> str:
+        try:
+            when = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        except ValueError:
+            return ""
+        return when.astimezone().strftime("%H:%M")
 
     def update_countdown(self):
-        """Recompute countdown from fetch_timestamp + eta_seconds."""
-        if self.eta_seconds <= 0 and not self.cancelled:
-            self._render_countdown("--", None)
-            return
-        elapsed = time.time() - self.fetch_timestamp
-        remaining = self.eta_seconds - elapsed
-        if remaining < -60:
-            # Long gone — drop the row instead of keeping "Parti" around
-            # until the next refresh rebuilds the list.
-            self.hide()
-        elif self.cancelled:
-            # No countdown for a train that won't come: it would read as
-            # one to catch.
-            self._render_countdown("Annulé", "countdown_departed")
-        elif remaining < -30:
-            self._render_countdown("Parti", "countdown_departed")
-        elif remaining < 60:
-            self._render_countdown("< 1 min", "countdown_imminent")
-        else:
-            # Round to whole seconds first so timer jitter can't flip
-            # e.g. 480.0s into "7 min" a tick early.
-            minutes = int(round(remaining)) // 60
-            self._render_countdown(f"{minutes} min", "countdown_normal")
-
-    def _render_countdown(self, text: str, color_key):
-        """Apply text/style only when changed — a stylesheet update every
-        second forces a relayout, which stutters scrolling on the Pi."""
-        theme = get_theme()
-        if self._countdown_shown == (text, color_key, theme):
-            return
-        self._countdown_shown = (text, color_key, theme)
+        text, state = countdown(self.departure)
         self.countdown_label.setText(text)
-        if color_key:
-            self.countdown_label.setStyleSheet(
-                f"color: {THEME_COLORS[theme][color_key]}; font-size: 22px; font-weight: bold;"
-            )
+        set_state(self.countdown_label, state)
+        self.setVisible(not is_long_gone(self.departure))
 
-
-# ─── FavouriteGroup ──────────────────────────────────────────────────────────
 
 class FavouriteGroup(QFrame):
-    """Groups departure cards for one favourite, with edit controls."""
+    """One favourite: what it is, its next departures, and edit controls."""
 
     delete_requested = pyqtSignal(object)  # emits the Favourite
     move_requested = pyqtSignal(object, int)  # Favourite, -1 (up) / +1 (down)
 
-    def __init__(self, favourite: Favourite, departures: list,
-                 edit_mode: bool = False, stale: bool = False,
-                 traffic: tuple = (), can_move_up: bool = False,
-                 can_move_down: bool = False, parent=None):
+    EDIT_BUTTON_PX = 44  # the size of a fingertip
+
+    def __init__(self, favourite: Favourite, parent=None):
         super().__init__(parent)
         self.setObjectName("favouriteGroup")
         self.favourite = favourite
-        self.cards = []
-        self.delete_btn = self.up_btn = self.down_btn = None
+        self.rows = []  # [DepartureRow], kept for reuse; the extra ones hidden
+        self._departures = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6)
-        layout.setSpacing(4)
+        layout.setContentsMargins(12, 8, 12, 6)
+        layout.setSpacing(3)
 
-        # Header row
-        header_row = QHBoxLayout()
-        if favourite.destination_name:
-            header_text = f"{favourite.stop_name}  \u2192  {favourite.destination_name}"
-        else:
-            header_text = favourite.stop_name
-        header_label = QLabel(header_text)
-        header_label.setObjectName("groupHeader")
-        header_row.addWidget(header_label, stretch=1)
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        self.badge = make_line_badge(
+            favourite.line_name, favourite.line_color, favourite.line_text_color,
+            width=60, font_px=16, padding_px=2)
+        header.addWidget(self.badge, alignment=Qt.AlignVCenter)
+        direction = favourite.destination_name or favourite.direction_label
+        self.header_label = make_label(
+            f"{favourite.stop_name}  →  {direction}" if direction else favourite.stop_name,
+            "groupHeader")
+        # Long names are cut rather than pushing the buttons off the screen
+        self.header_label.setMinimumWidth(1)
+        header.addWidget(self.header_label, stretch=1)
 
-        if edit_mode:
-            self.up_btn = self._make_move_btn(Icons.ARROW_UP, -1, can_move_up)
-            self.down_btn = self._make_move_btn(Icons.ARROW_DOWN, 1, can_move_down)
-            header_row.addWidget(self.up_btn)
-            header_row.addWidget(self.down_btn)
-            self.delete_btn = QPushButton(Icons.CLOSE)
-            self.delete_btn.setObjectName("deleteBtn")
-            self.delete_btn.setFont(icon_font(14))
-            self.delete_btn.clicked.connect(
-                lambda: self.delete_requested.emit(self.favourite))
-            header_row.addWidget(self.delete_btn)
-
-        layout.addLayout(header_row)
+        self.up_btn = self._edit_button(
+            Icons.ARROW_UP, "moveBtn", lambda: self.move_requested.emit(favourite, -1))
+        self.down_btn = self._edit_button(
+            Icons.ARROW_DOWN, "moveBtn", lambda: self.move_requested.emit(favourite, 1))
+        self.delete_btn = self._edit_button(
+            Icons.CLOSE, "deleteBtn", lambda: self.delete_requested.emit(favourite))
+        header.addWidget(self.up_btn)
+        header.addWidget(self.down_btn)
+        header.addSpacing(16)  # deleting must not be a near miss of moving
+        header.addWidget(self.delete_btn)
+        layout.addLayout(header)
 
         # Last refresh of this stop failed: the rows below are from an
         # earlier fetch and may miss newly announced trains or delays.
-        self.stale_label = None
-        if stale and departures is not None:
-            self.stale_label = QLabel("Données non actualisées")
-            self.stale_label.setObjectName("staleLabel")
-            layout.addWidget(self.stale_label)
+        self.stale_label = make_label("Données non actualisées", "staleLabel")
+        layout.addWidget(self.stale_label)
+        self.traffic_label = make_label("", "trafficLabel")
+        self.traffic_label.setWordWrap(True)
+        layout.addWidget(self.traffic_label)
+        self.message_label = make_label("", "noDepartureLabel")
+        layout.addWidget(self.message_label)
 
-        self.traffic_labels = []
-        for message in traffic:
-            lbl = QLabel(f"\u26a0  {message}")
-            lbl.setObjectName("trafficLabel")
-            lbl.setWordWrap(True)
-            self.traffic_labels.append(lbl)
-            layout.addWidget(lbl)
-
-        # Departure cards
-        if departures is None:
-            # Not fetched yet (startup, or every fetch failed so far) —
-            # don't claim there is nothing scheduled.
-            waiting = QLabel("En attente des horaires...")
-            waiting.setObjectName("noDepartureLabel")
-            layout.addWidget(waiting)
-        elif departures:
-            for dep in departures[:5]:
-                card = DepartureCard(
-                    dep,
-                    line_color=favourite.line_color,
-                    line_text_color=favourite.line_text_color,
-                    badge_name=favourite.line_name,
-                )
-                self.cards.append(card)
-                layout.addWidget(card)
-        else:
-            no_dep = QLabel("Aucun départ prévu")
-            no_dep.setObjectName("noDepartureLabel")
-            layout.addWidget(no_dep)
-
-    def _make_move_btn(self, icon: str, delta: int, enabled: bool) -> QPushButton:
-        btn = QPushButton(icon)
-        btn.setObjectName("moveBtn")
-        btn.setFont(icon_font(18))
-        btn.setEnabled(enabled)
-        btn.clicked.connect(lambda: self.move_requested.emit(self.favourite, delta))
+    def _edit_button(self, icon, name, on_click) -> QPushButton:
+        btn = make_icon_button(icon, name, 24, on_click)
+        btn.setFixedSize(self.EDIT_BUTTON_PX, self.EDIT_BUTTON_PX)
+        btn.hide()
         return btn
 
+    def show_departures(self, departures, stale: bool = False, traffic: tuple = ()):
+        """`departures` is None as long as none could be fetched."""
+        self._departures = departures
+        self.stale_label.setVisible(stale and departures is not None)
+        self.traffic_label.setText("\n".join(f"⚠  {message}" for message in traffic))
+        self.traffic_label.setVisible(bool(traffic))
+        while len(self.rows) < len(departures or ()):
+            row = DepartureRow(self)
+            self.rows.append(row)
+            self.layout().addWidget(row)
+        for row in self.rows[len(departures or ()):]:
+            row.departure = None
+            row.hide()
+        for row, departure in zip(self.rows, departures or ()):
+            row.show_departure(departure, self.favourite.destination_name)
+        self._update_message()
+
+    def set_edit_mode(self, editing: bool, can_move_up: bool, can_move_down: bool):
+        for btn in (self.up_btn, self.down_btn, self.delete_btn):
+            btn.setVisible(editing)
+        self.up_btn.setEnabled(can_move_up)
+        self.down_btn.setEnabled(can_move_down)
+
     def update_countdowns(self):
-        for card in self.cards:
-            card.update_countdown()
+        for row in self.rows:
+            if row.departure:
+                row.update_countdown()
+        self._update_message()
 
+    def _update_message(self):
+        """Say so when there is no row to show, for lack of departures or
+        because they have all left since the last refresh."""
+        self.message_label.setText(
+            "En attente des horaires..." if self._departures is None
+            else "Aucun départ prévu")
+        self.message_label.setVisible(all(row.isHidden() for row in self.rows))
 
-# ─── HomeScreen ──────────────────────────────────────────────────────────────
 
 class HomeScreen(QWidget):
     """Main display showing favourites and their departures."""
 
     add_requested = pyqtSignal()
     refresh_requested = pyqtSignal()
-    edit_toggled = pyqtSignal()
     settings_requested = pyqtSignal()
     heating_requested = pyqtSignal()
+    delete_requested = pyqtSignal(object)  # Favourite
+    move_requested = pyqtSignal(object, int)  # Favourite, -1 / +1
+    undo_requested = pyqtSignal()
 
-    POPULATE_MAX_DEFER_S = 5.0
+    UNDO_MS = 8000
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.edit_mode = False
-        self.groups = []
-        self._pending_populate = None
-        self._populate_deferred_since = None  # monotonic time of first deferral
-        self._populate_retry = QTimer(self)
-        self._populate_retry.setSingleShot(True)
-        self._populate_retry.setInterval(250)
-        self._populate_retry.timeout.connect(self._apply_pending_populate)
+        self.groups = []  # [FavouriteGroup], in display order
         self._setup_ui()
 
     def _setup_ui(self):
@@ -271,181 +233,117 @@ class HomeScreen(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        # ── Header
-        header = QFrame()
-        header.setObjectName("headerBar")
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(12, 4, 12, 4)
-
-        # Clock in place of a title: on a wall display the time is what
-        # you check alongside the departures.
-        self.header_clock = QLabel("")
-        self.header_clock.setObjectName("headerClock")
-        header_layout.addWidget(self.header_clock)
-        self.header_date = QLabel("")
-        self.header_date.setObjectName("headerDate")
-        self.header_date.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        header_layout.addSpacing(10)
-        header_layout.addWidget(self.header_date, stretch=1)
+        # ── Header. Clock in place of a title: on a wall display the time is
+        # what you check alongside the departures.
+        header = make_header_bar(layout)
+        self.header_clock = make_label("", "headerClock")
+        header.addWidget(self.header_clock)
+        header.addSpacing(10)
+        self.header_date = make_label("", "headerDate")
+        header.addWidget(self.header_date, stretch=1)
         self.update_clock()
 
-        # Radiators (Home Assistant). Hidden unless the device has one to
-        # talk to: see set_heating_available().
-        self.heating_btn = QPushButton(Icons.THERMOSTAT)
-        self.heating_btn.setObjectName("headerBtn")
-        self.heating_btn.setFont(icon_font(20))
-        self.heating_btn.clicked.connect(self.heating_requested.emit)
+        def button(icon, on_click):
+            btn = make_icon_button(icon, "headerBtn", 26, on_click)
+            header.addWidget(btn)
+            return btn
+
+        # Radiators: hidden unless there is a Home Assistant to talk to
+        self.heating_btn = button(Icons.THERMOSTAT, self.heating_requested.emit)
         self.heating_btn.hide()
-        header_layout.addWidget(self.heating_btn)
+        self.refresh_btn = button(Icons.REFRESH, self.refresh_requested.emit)
+        self.edit_btn = button(Icons.EDIT, lambda: self.set_edit_mode(not self.edit_mode))
+        self.add_btn = button(Icons.ADD, self.add_requested.emit)
+        self.settings_btn = button(Icons.SETTINGS, self.settings_requested.emit)
 
-        self.refresh_btn = QPushButton(Icons.REFRESH)
-        self.refresh_btn.setObjectName("headerBtn")
-        self.refresh_btn.setFont(icon_font(20))
-        self.refresh_btn.clicked.connect(self.refresh_requested.emit)
-        header_layout.addWidget(self.refresh_btn)
+        # ── Favourites
+        self.empty_label = make_label(
+            "Aucun favori\nAppuyez sur + pour ajouter un arrêt", "emptyLabel")
+        self.empty_label.hide()
+        layout.addWidget(self.empty_label, stretch=1)
+        self.scroll, self.scroll_layout = make_scroll_list(layout, spacing=0)
 
-        self.edit_btn = QPushButton(Icons.EDIT)
-        self.edit_btn.setObjectName("headerBtn")
-        self.edit_btn.setFont(icon_font(20))
-        self.edit_btn.clicked.connect(self._toggle_edit_mode)
-        header_layout.addWidget(self.edit_btn)
-
-        self.add_btn = QPushButton("+")
-        self.add_btn.setObjectName("headerBtn")
-        self.add_btn.clicked.connect(self.add_requested.emit)
-        header_layout.addWidget(self.add_btn)
-
-        self.settings_btn = QPushButton(Icons.SETTINGS)
-        self.settings_btn.setObjectName("headerBtn")
-        self.settings_btn.setFont(icon_font(20))
-        self.settings_btn.clicked.connect(self.settings_requested.emit)
-        header_layout.addWidget(self.settings_btn)
-
-        layout.addWidget(header)
-
-        # ── Scroll area
-        self.scroll = make_touch_scroll_area()
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-
-        self.scroll_content = QWidget()
-        self.scroll_layout = QVBoxLayout(self.scroll_content)
-        self.scroll_layout.setContentsMargins(0, 4, 0, 4)
-        self.scroll_layout.setSpacing(4)
-        self.scroll_layout.addStretch()
-        self.scroll.setWidget(self.scroll_content)
-        layout.addWidget(self.scroll, stretch=1)
-
-        # ── Empty state
-        self.empty_label = QLabel("Aucun favori\nAppuyez sur + pour ajouter un arrêt")
-        self.empty_label.setObjectName("emptyLabel")
-        self.empty_label.setAlignment(Qt.AlignCenter)
+        # ── Undo bar, for a few seconds after a favourite is deleted
+        self.undo_bar = QFrame()
+        self.undo_bar.setObjectName("undoBar")
+        undo_layout = QHBoxLayout(self.undo_bar)
+        undo_layout.setContentsMargins(12, 4, 12, 4)
+        self.undo_label = make_label("", "undoLabel")
+        undo_layout.addWidget(self.undo_label, stretch=1)
+        undo_btn = QPushButton("Annuler")
+        undo_btn.setObjectName("undoBtn")
+        undo_btn.clicked.connect(self._on_undo)
+        undo_layout.addWidget(undo_btn)
+        self.undo_bar.hide()
+        layout.addWidget(self.undo_bar)
+        self._undo_timer = QTimer(self)
+        self._undo_timer.setSingleShot(True)
+        self._undo_timer.setInterval(self.UNDO_MS)
+        self._undo_timer.timeout.connect(self.undo_bar.hide)
 
         # ── Status bar
-        status_bar = QFrame()
-        status_bar.setObjectName("statusBar")
-        status_layout = QHBoxLayout(status_bar)
-        status_layout.setContentsMargins(8, 0, 8, 0)
-
-        self.updated_label = QLabel("")
-        self.updated_label.setObjectName("statusLabel")
-        status_layout.addWidget(self.updated_label, stretch=1)
-
-        self.next_refresh_label = QLabel("")
-        self.next_refresh_label.setObjectName("statusLabel")
-        status_layout.addWidget(self.next_refresh_label)
-
-        layout.addWidget(status_bar)
+        status, self.updated_label = make_status_bar(layout)
+        self.next_refresh_label = make_label("", "statusLabel")
+        status.addWidget(self.next_refresh_label)
 
     def set_heating_available(self, available: bool):
         self.heating_btn.setVisible(available)
 
-    def _toggle_edit_mode(self):
-        self.edit_mode = not self.edit_mode
-        self.apply_theme()
-        self.edit_toggled.emit()
+    # ── Edit mode ──
 
-    def apply_theme(self):
-        """Recolour what isn't covered by the stylesheet."""
-        colors = THEME_COLORS[get_theme()]
-        self.edit_btn.setStyleSheet(
-            f"background-color: {colors['edit_active_bg']}; color: {colors['edit_active_fg']};"
-            if self.edit_mode else "")
+    def set_edit_mode(self, editing: bool):
+        self.edit_mode = editing
+        set_state(self.edit_btn, "active" if editing else "")
+        self._update_edit_controls()
 
-    def populate(self, favourites, departure_map, delete_callback=None,
-                 stale_keys=(), traffic=None, move_callback=None):
-        """Rebuild the scroll area with favourite groups.
+    def _update_edit_controls(self):
+        last = len(self.groups) - 1
+        for i, group in enumerate(self.groups):
+            group.set_edit_mode(self.edit_mode, can_move_up=i > 0, can_move_down=i < last)
 
-        Deferred while a touch scroll gesture is in flight: tearing the
-        widgets out from under the finger kills the gesture mid-scroll.
-        The deferral is capped (POPULATE_MAX_DEFER_S): if the touchscreen
-        loses a release, QScroller stays "pressed" forever, and the list
-        used to never refresh again until a reboot.
+    def offer_undo(self, favourite: Favourite):
+        self.undo_label.setText(f"« {favourite.stop_name} » supprimé")
+        self.undo_bar.show()
+        self._undo_timer.start()
+
+    def _on_undo(self):
+        self._undo_timer.stop()
+        self.undo_bar.hide()
+        self.undo_requested.emit()
+
+    # ── Departures ──
+
+    def show_favourites(self, favourites, departures, stale_keys=(), traffic=None):
+        """Show each favourite with its departures ({fav.key: [Departure]}).
+
+        Groups are updated in place: replacing them would pull the list out
+        from under a finger scrolling it.
         """
-        self._pending_populate = (list(favourites), dict(departure_map),
-                                  delete_callback, set(stale_keys),
-                                  dict(traffic or {}), move_callback)
-        scroller = QScroller.scroller(self.scroll.viewport())
-        if scroller.state() != QScroller.Inactive:
-            self._populate_retry.start()
-            return
-        self._apply_pending_populate()
+        existing = {group.favourite.key: group for group in self.groups}
+        groups = [existing.pop(fav.key, None) or self._make_group(fav) for fav in favourites]
+        for group in existing.values():
+            self.scroll_layout.removeWidget(group)
+            group.hide()
+            group.deleteLater()
+        if groups != self.groups:
+            for i, group in enumerate(groups):
+                self.scroll_layout.insertWidget(i, group)
+            self.groups = groups
+        self._update_edit_controls()
 
-    def _apply_pending_populate(self):
-        if self._pending_populate is None:
-            return
-        scroller = QScroller.scroller(self.scroll.viewport())
-        if scroller.state() != QScroller.Inactive:
-            now = time.monotonic()
-            if self._populate_deferred_since is None:
-                self._populate_deferred_since = now
-            if now - self._populate_deferred_since < self.POPULATE_MAX_DEFER_S:
-                self._populate_retry.start()
-                return
-            # Gesture stuck (lost touch release): reset it and rebuild anyway.
-            scroller.stop()
-        self._populate_deferred_since = None
-        self._populate_retry.stop()
+        for group in groups:
+            fav = group.favourite
+            group.show_departures(departures.get(fav.key),  # None = not fetched yet
+                                  stale=fav.key in stale_keys,
+                                  traffic=(traffic or {}).get(fav.line_id, ()))
+        self.empty_label.setVisible(not groups)
+        self.scroll.setVisible(bool(groups))
 
-        (favourites, departure_map, delete_callback, stale_keys,
-         traffic, move_callback) = self._pending_populate
-        self._pending_populate = None
-
-        scroll_pos = self.scroll.verticalScrollBar().value()
-
-        # Clear old groups (keep the reusable empty-state label alive)
-        self.groups.clear()
-        while self.scroll_layout.count() > 0:
-            item = self.scroll_layout.takeAt(0)
-            widget = item.widget()
-            if widget is self.empty_label:
-                widget.setParent(None)
-            elif widget:
-                widget.deleteLater()
-
-        if not favourites:
-            self.scroll_layout.addWidget(self.empty_label)
-            self.empty_label.show()
-            self.scroll_layout.addStretch()
-            return
-
-        last = len(favourites) - 1
-        for i, fav in enumerate(favourites):
-            group = FavouriteGroup(
-                fav, departure_map.get(fav.key),  # None = not fetched yet
-                edit_mode=self.edit_mode,
-                stale=fav.key in stale_keys,
-                traffic=tuple(traffic.get(fav.line_id, ())),
-                can_move_up=i > 0, can_move_down=i < last)
-            if delete_callback:
-                group.delete_requested.connect(delete_callback)
-            if move_callback:
-                group.move_requested.connect(move_callback)
-            self.groups.append(group)
-            self.scroll_layout.addWidget(group)
-
-        self.scroll_layout.addStretch()
-        # Restore scroll position once the new content has been laid out
-        QTimer.singleShot(0, lambda: self.scroll.verticalScrollBar().setValue(scroll_pos))
+    def _make_group(self, favourite: Favourite) -> FavouriteGroup:
+        group = FavouriteGroup(favourite)
+        group.delete_requested.connect(self.delete_requested)
+        group.move_requested.connect(self.move_requested)
+        return group
 
     def update_countdowns(self):
         """Called every second to update all departure countdowns."""
@@ -461,14 +359,12 @@ class HomeScreen(QWidget):
         self.header_date.setText(
             f"{FRENCH_DAYS[now.weekday()]} {day} {FRENCH_MONTHS[now.month - 1]}")
 
-    def set_updated_time(self, text: str, error: bool = False):
+    def set_status(self, text: str, error: bool = False):
         set_status_text(self.updated_label, text, error)
 
     def set_next_refresh(self, text: str):
         self.next_refresh_label.setText(text)
 
-
-# ─── SleepOverlay ────────────────────────────────────────────────────────────
 
 class SleepOverlay(QWidget):
     """Full-screen overlay shown when the kiosk is asleep."""
@@ -488,15 +384,14 @@ class SleepOverlay(QWidget):
         layout.setAlignment(Qt.AlignCenter)
         layout.setSpacing(16)
 
-        moon = QLabel(Icons.MOON)
-        moon.setFont(icon_font(56))
+        moon = make_icon_label(Icons.MOON, 72)
         moon.setAlignment(Qt.AlignCenter)
-        moon.setStyleSheet("color: #30363d; background-color: black;")
+        moon.setStyleSheet(moon.styleSheet() + "color: #30363d;")
         layout.addWidget(moon)
 
         hint = QLabel("Appuyez pour activer")
         hint.setAlignment(Qt.AlignCenter)
-        hint.setStyleSheet("color: #484f58; font-size: 28px; background-color: black;")
+        hint.setStyleSheet("color: #484f58; font-size: 28px;")
         layout.addWidget(hint)
 
     def mousePressEvent(self, event):

@@ -18,10 +18,34 @@ jobs:
       - name: Install Qt runtime libraries
         run: sudo apt-get update && sudo apt-get install -y libegl1 libxkbcommon0 libgl1
       - name: Install dependencies
-        run: pip install -r requirements.txt pyflakes
-      - name: Lint (unused imports, undefined names)
-        run: python -m pyflakes main.py api.py ha.py models.py styles.py widgets/
+        run: pip install -r requirements.txt pyflakes pyyaml
+      - name: Lint Python (unused imports, undefined names)
+        run: python -m pyflakes *.py widgets/ tests/
+      - name: Lint shell scripts
+        run: shellcheck -S warning *.sh
       - name: Unit tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest test_app.py -m "not live" -q
+        run: python -m pytest -q
+
+  # The Pi follows `stable` (see update.sh): only tested code reaches it.
+  release:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Move stable to this commit
+        run: |
+          # An older run finishing last must not move it backwards
+          if git merge-base --is-ancestor HEAD origin/stable 2>/dev/null; then
+            echo "stable is already at or past this commit"
+          else
+            git push origin HEAD:refs/heads/stable
+          fi

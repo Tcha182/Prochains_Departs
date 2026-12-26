@@ -9,7 +9,6 @@
 #   sudo /home/pi/app/pi-system.sh
 set -uo pipefail
 
-APP_DIR="/home/pi/app"
 PI_USER="pi"
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -47,7 +46,7 @@ PACKAGES=(
 )
 missing=()
 for pkg in "${PACKAGES[@]}"; do
-    dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed" \
+    [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null)" == *"install ok installed"* ]] \
         || missing+=("$pkg")
 done
 if [ ${#missing[@]} -gt 0 ]; then
@@ -98,6 +97,7 @@ if [ -f "$BOOT_CONFIG" ] && ! grep -q '^dtparam=watchdog=on' "$BOOT_CONFIG"; the
     echo 'dtparam=watchdog=on' >> "$BOOT_CONFIG"
     echo "enabled hardware watchdog (active after next reboot)"
 fi
+
 # ─── Boot command line ───────────────────────────────────────────────────────
 
 # A first-boot hook (`init=/bin/sh -c "...; exec /sbin/init"`, left by the
@@ -519,8 +519,8 @@ if [ -f "$HA_UNIT" ]; then
     # run. Home Assistant may still be starting: then the next run does it.
     if [ -f /home/pi/app/ha_sync.py ] \
         && [ "$(docker inspect -f '{{.State.Running}}' homeassistant 2>/dev/null)" = "true" ]; then
-        ( cd /home/pi/app && sudo -u pi env QT_QPA_PLATFORM=offscreen timeout 30 \
-            python3 -c 'import ha; print(ha._get_token())' 2>/dev/null ) \
+        ( cd /home/pi/app && sudo -u pi timeout 30 \
+            python3 -c 'import ha; print(ha.get_token())' 2>/dev/null ) \
             | timeout 90 docker exec -i homeassistant python3 -c "$(cat /home/pi/app/ha_sync.py)" \
             || echo "heating sync skipped, will retry next run" >&2
     fi

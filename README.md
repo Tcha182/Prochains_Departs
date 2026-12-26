@@ -7,11 +7,11 @@ Shows upcoming departures for your saved stops with live countdowns, line badges
 ## Features
 
 - **Two search flows**: by stop name, or by transport type (Bus, Metro, Tramway, Train/RER) then line
-- **Direction filtering**: Choose which direction to monitor at each stop (branches of the same line, e.g. RER B to Robinson / Saint-Remy, are kept apart)
+- **Direction filtering**: Choose which direction to monitor at each stop (branches of the same line, e.g. RER B to Robinson / Saint-Remy, are kept apart), or follow every destination in that direction
 - **Traffic info**: Current disruptions for each favourite's line, refreshed every 5 minutes
 - **Clock**: Time and date in the home screen header
 - **Live countdowns**: Updated every second from SIRI Lite real-time data, computed against the server clock (immune to Pi clock drift)
-- **Favourites**: Saved locally with atomic writes (crash-safe); reorder them with the arrows in edit mode. An unreadable `favourites.json` is kept aside as `favourites.json.corrupt-<date>` instead of being overwritten
+- **Favourites**: Saved locally with atomic writes (crash-safe); reorder or delete them in edit mode, with an undo. An unreadable `favourites.json` is kept aside as `favourites.json.corrupt-<date>` instead of being overwritten
 - **Clear status**: Cancelled trains show "Annulé" instead of a countdown; a stop whose last refresh failed is flagged "Données non actualisées"
 - **Auto-refresh**: Every 1 minute, stops fetched in parallel (pauses 2am-5am). A failed refresh is retried after 5, 10, 20 and 40 s instead of waiting a full minute, and the last known departures stay on screen meanwhile
 - **Touch-optimised**: 800x480 layout with kinetic scrolling, tap feedback, and virtual AZERTY keyboard with an accent/symbol layer
@@ -29,14 +29,18 @@ Shows upcoming departures for your saved stops with live countdowns, line badges
 
 | File | Role |
 |---|---|
-| `main.py` | Entry point, MainWindow, timers, navigation, sleep mode |
-| `widgets/` | UI widgets, one module per screen: `home.py`, `search.py`, `settings.py`, `heating.py`, `keyboard.py`, plus shared touch helpers in `common.py` |
-| `api.py` | QThread-based API workers (SIRI Lite departures and traffic info, IDFM Open Data, WiFi) |
-| `ha.py` | Home Assistant client and workers (sign-in, radiator state, commands) |
-| `models.py` | Dataclasses, shared helpers, JSON persistence (atomic writes) |
+| `main.py` | Entry point and `MainWindow`, which ties the parts below together |
+| `live.py` | `LiveData`: when to fetch departures and traffic info, retries, stale data |
+| `sleep.py` | `SleepController`: sleep mode, night pause, evening dimming |
+| `widgets/` | UI, one module per screen: `home.py`, `search.py`, `settings.py`, `heating.py`, `keyboard.py`, plus shared helpers in `common.py` |
 | `styles.py` | QSS theme stylesheets and Material Icons helpers |
+| `idfm.py` | IDFM client: departures, traffic info, line and stop search |
+| `ha.py` | Home Assistant client: sign-in, radiator state, commands |
+| `system.py` | The device: WiFi, app updates, backlight |
+| `tasks.py` | `TaskRunner`: runs the blocking calls above on a thread |
+| `models.py` | Dataclasses, shared helpers, JSON persistence (atomic writes) |
 
-API workers run on background `QThread`s with catch-all error handling to prevent thread leaks. The main thread handles UI updates and countdown interpolation.
+`idfm.py`, `ha.py` and `system.py` are plain blocking functions without any Qt. The UI calls them through `run_task(work, on_done)`: `work()` runs on its own thread, then `on_done(result, error)` on the UI thread, where `error` carries a message ready for the screen.
 
 ## Requirements
 
@@ -68,24 +72,25 @@ python main.py
 ## Testing
 
 ```bash
-QT_QPA_PLATFORM=offscreen pytest test_app.py -v -m "not live"
+pip install pyyaml   # for the generated Home Assistant config
+QT_QPA_PLATFORM=offscreen python -m pytest
 ```
 
-These run on GitHub Actions for every push to `main` and every pull request (`.github/workflows/tests.yml`).
+These run on GitHub Actions for every push to `main` and every pull request (`.github/workflows/tests.yml`), with a lint of the Python code and shell scripts.
 
-Live integration tests (require network + valid API key):
+Tests against the real APIs (the real-time ones need a valid API key):
 
 ```bash
-pytest test_app.py -v -m live
+QT_QPA_PLATFORM=offscreen python -m pytest -m live
 ```
 
 ## Raspberry Pi Deployment
 
-Target: Raspberry Pi 4 + official 7" touchscreen (800x480) running Raspberry Pi OS Lite (Bookworm, 64-bit).
+Target: Raspberry Pi 4 + official 7" touchscreen (800x480) running Raspberry Pi OS Lite (Trixie, 64-bit).
 
 ### Autonomous setup (no keyboard needed)
 
-1. **Flash the SD card** with [Raspberry Pi Imager](https://www.raspberrypi.com/software/). Choose *Raspberry Pi OS Lite (64-bit)* and click the settings icon to configure:
+1. **Flash the SD card** with [Raspberry Pi Imager](https://www.raspberrypi.com/software/). Choose *Raspberry Pi OS Lite (64-bit)* and fill in the customisation settings:
    - Username: `pi`, set a password
    - Enable SSH (for remote access later)
    - Configure WiFi (SSID + password), or use Ethernet
@@ -96,10 +101,11 @@ Target: Raspberry Pi 4 + official 7" touchscreen (800x480) running Raspberry Pi 
 powershell -ExecutionPolicy Bypass -File prepare-sd.ps1
 ```
 
+   It works with the settings written by Imager 2 (cloud-init, `user-data`) and by older versions (`firstrun.sh`).
+
 3. **Eject, insert, power on.** The Pi handles everything automatically:
-   - First boot: creates user, connects to WiFi, reboots
-   - Second boot: installs packages, clones the app from GitHub, reboots
-   - Third boot: the app starts on the touchscreen
+   - It creates the user, connects to WiFi, installs the packages, clones the app from GitHub, and reboots along the way
+   - The app then starts on the touchscreen
 
 4. **Enter your API token** via the Settings screen on the touchscreen (or via SSH: `nano /home/pi/app/.env`).
 
@@ -125,17 +131,19 @@ The Pi is fully autonomous:
 - OS updates (Debian security + Raspberry Pi kernel/firmware) install daily, auto-reboot at 4am if needed
 - Hardware watchdog reboots the Pi if it freezes
 - Network hardening: WiFi power saving off, WiFi reconnects forever, and a network watchdog (every 2 min) that restarts NetworkManager when the IDFM APIs are unreachable, or reboots if the local network stays down ~10 min
-- The app restarts itself if departures haven't refreshed for 15 min while awake
+- The app restarts itself after 15 min awake without any answer from the server (a refused API key or a spent quota is an answer: it is shown instead)
 - **Paramètres** shows the running version (commit + date), to check an update actually landed
 
 ### Updating the app and the system
 
 Everything the Pi needs lives in the repo:
 
-- **`update.sh`** — run by `app-update.timer` about a minute after each boot and nightly at 3:30am. Fast-forwards to GitHub's `main`, then runs `pi-system.sh`, then restarts the app if the code changed. Offline or diverged checkout: keeps the current version and retries next time.
+- **`update.sh`** — run by `app-update.timer` about a minute after each boot and nightly at 3:30am. Fast-forwards to GitHub's `stable` branch, then runs `pi-system.sh`, then restarts the app if the code changed. Offline or diverged checkout: keeps the current version and retries next time.
 - **`pi-system.sh`** — the whole system configuration (packages, systemd units, watchdogs, WiFi hardening, unattended-upgrades). Idempotent: files are only rewritten, and services only reloaded, when their content changes.
 
-So a change to the system config is deployed exactly like a code change: commit, push, and the Pi applies it at the next update check. No SSH needed.
+`stable` is moved to `main`'s latest commit by GitHub Actions once its tests pass, so a broken push never reaches the display. (Until that branch exists, the Pi follows `main`.) Never commit to it directly.
+
+So a change to the system config is deployed exactly like a code change: commit, push to `main`, and once the tests pass the Pi applies it at the next update check. No SSH needed.
 
 You can also trigger an app update from **Paramètres > Mise à jour** on the touchscreen (code only; the system config follows at the next scheduled run), or by SSH:
 
@@ -189,15 +197,17 @@ HA_TOKEN=your-long-lived-token
 ```
 .
 ├── main.py                       App entry point
+├── live.py, sleep.py             Live data, sleep mode
 ├── widgets/                      PyQt5 UI widgets (home, search, settings, heating, keyboard)
-├── api.py                        API workers (SIRI Lite, IDFM Open Data, WiFi)
-├── ha.py                         Home Assistant client (radiators)
-├── models.py                     Dataclasses and persistence
 ├── styles.py                     QSS stylesheets + icon helpers
+├── idfm.py, ha.py, system.py     IDFM, Home Assistant, and the device itself
+├── tasks.py                      Background tasks
+├── models.py                     Dataclasses and persistence
+├── ha_sync.py                    Heating history and dashboard in Home Assistant
 ├── MaterialIcons-Regular.ttf     Material Icons font (Google)
-├── test_app.py                   Test suite
+├── tests/                        Test suite
 ├── requirements.txt              Python dependencies
-├── .github/workflows/tests.yml   CI: lint + unit tests
+├── .github/workflows/tests.yml   CI: lint + unit tests, then moves `stable`
 ├── setup-pi.sh                   One-time Pi setup (installs git, clones, runs pi-system.sh)
 ├── pi-system.sh                  Pi system config, re-applied on every update (idempotent)
 ├── update.sh                     Pulls code, applies pi-system.sh, restarts the app

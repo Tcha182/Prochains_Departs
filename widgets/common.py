@@ -6,7 +6,7 @@ from PyQt5.QtWidgets import (
     QScroller, QScrollerProperties, QApplication,
 )
 
-from styles import THEME_COLORS, get_theme, Icons, icon_font
+from styles import Icons, icon_style, set_state
 
 
 # ─── Page building blocks ────────────────────────────────────────────────────
@@ -20,25 +20,54 @@ def make_page():
     return page, layout
 
 
-def make_icon_button(icon: str, name: str, size: int, on_click) -> QPushButton:
+def make_label(text: str, name: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName(name)
+    return label
+
+
+def make_icon_label(icon: str, px: int, name: str = "") -> QLabel:
+    label = make_label(icon, name)
+    label.setStyleSheet(icon_style(px))
+    return label
+
+
+def make_icon_button(icon: str, name: str, px: int, on_click) -> QPushButton:
     btn = QPushButton(icon)
     btn.setObjectName(name)
-    btn.setFont(icon_font(size))
+    btn.setStyleSheet(icon_style(px))
     btn.clicked.connect(lambda: on_click())
     return btn
 
 
-def make_header(title: str, on_back, parent_layout):
-    """Header bar with a back button. Returns (its layout, title label)."""
+def make_header_bar(parent_layout) -> QHBoxLayout:
+    """Empty header bar. Returns its layout."""
     header = QFrame()
     header.setObjectName("headerBar")
     layout = QHBoxLayout(header)
     layout.setContentsMargins(12, 4, 12, 4)
-    layout.addWidget(make_icon_button(Icons.BACK, "backBtn", 22, on_back))
-    label = QLabel(title)
-    label.setObjectName("headerTitle")
-    layout.addWidget(label, stretch=1)
     parent_layout.addWidget(header)
+    return layout
+
+
+def make_header(title: str, on_back, parent_layout):
+    """Header bar with a back button. Returns (its layout, title label)."""
+    layout = make_header_bar(parent_layout)
+    layout.addWidget(make_icon_button(Icons.BACK, "backBtn", 28, on_back))
+    label = make_label(title, "headerTitle")
+    layout.addWidget(label, stretch=1)
+    return layout, label
+
+
+def make_status_bar(parent_layout):
+    """Thin bar at the bottom. Returns (its layout, main label)."""
+    bar = QFrame()
+    bar.setObjectName("statusBar")
+    layout = QHBoxLayout(bar)
+    layout.setContentsMargins(8, 0, 8, 0)
+    label = make_label("", "statusLabel")
+    layout.addWidget(label, stretch=1)
+    parent_layout.addWidget(bar)
     return layout, label
 
 
@@ -55,17 +84,21 @@ def make_scroll_list(parent_layout, spacing: int = 2, margin: int = 0):
     return scroll, layout
 
 
-def clear_layout(layout):
+def fill_list(layout, rows: list):
+    """Replace the content of a make_scroll_list() layout."""
     while layout.count() > 0:
         widget = layout.takeAt(0).widget()
         if widget:
+            widget.hide()  # gone now, not at the next event loop turn
             widget.deleteLater()
+    for row in rows:
+        layout.addWidget(row)
+    layout.addStretch()
 
 
 def make_placeholder(text: str) -> QLabel:
     """What an empty list shows instead of rows."""
-    label = QLabel(text)
-    label.setObjectName("noDepartureLabel")
+    label = make_label(text, "noDepartureLabel")
     label.setAlignment(Qt.AlignCenter)
     return label
 
@@ -73,8 +106,7 @@ def make_placeholder(text: str) -> QLabel:
 def set_status_text(label: QLabel, text: str, error: bool = False):
     """Errors must stand out from the dim routine status text."""
     label.setText(text)
-    label.setStyleSheet(
-        f"color: {THEME_COLORS[get_theme()]['countdown_imminent']};" if error else "")
+    set_state(label, "error" if error else "")
 
 
 def make_line_badge(text: str, bg: str, fg: str, width: int, font_px: int,
