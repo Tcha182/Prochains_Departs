@@ -139,6 +139,15 @@ class Radiator:
     room: str = ""                 # Home Assistant area, "" if none
 
 
+@dataclass
+class HeatingPoint:
+    """What a radiator (or a room) was doing from a given time on."""
+    time: float  # epoch seconds
+    temperature: Optional[float] = None
+    target: Optional[float] = None
+    heating: bool = False
+
+
 def write_atomic(path: str, text: str, mode: int = 0o666) -> None:
     """Replace a file in one step, so a power cut leaves the old content or
     the new one. A full or read-only disk is logged, not raised: the app

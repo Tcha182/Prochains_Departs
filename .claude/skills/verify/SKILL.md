@@ -74,4 +74,5 @@ Verify against a real Home Assistant, not only the `FakeHomeAssistant` in the te
 
 Flows worth driving: tap + several times (display follows at once, one command
 after ~0.8 s), mode button through to Arrêt and back, a refresh while a change is
-pending (must not flip back), back button, idle return to home.
+pending (must not flip back), back button, idle return to home, history charts (tap one,
+scroll them, 24 h / 7 jours).

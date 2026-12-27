@@ -28,6 +28,7 @@ class Icons:
     ARROW_UP = "\ue5d8"     # arrow_upward
     ARROW_DOWN = "\ue5db"   # arrow_downward
     THERMOSTAT = "\uf076"   # thermostat
+    CHART = "\ue6e1"        # show_chart
     VISIBILITY = "\ue8f4"   # visibility
     ADD = "\ue145"          # add
 
@@ -79,6 +80,9 @@ _PALETTE = {
     "traffic_bg": ("#2d2410", "#fff8c5"),
     "gone": ("#f85149", "#cf222e"),
     "heating": ("#f0883e", "#bc4c00"),
+    # Charts: checked for contrast and colour-blindness on both backgrounds
+    "chart_line": ("#4493f8", "#0969da"),
+    "chart_heat": ("#db6d28", "#bc4c00"),
     "connected": ("#3fb950", "#1a7f37"),
 }
 
@@ -585,6 +589,44 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 #roomChevron {
     color: %(muted)s;
     font-size: 30px;
+}
+#temperatureChart {
+    qproperty-lineColor: %(chart_line)s;
+    qproperty-heatColor: %(chart_heat)s;
+    qproperty-inkColor: %(muted)s;
+    qproperty-gridColor: %(separator)s;
+}
+#periodBtn {
+    background-color: transparent;
+    border: 1px solid %(border)s;
+    border-radius: 8px;
+    color: %(muted)s;
+    font-size: 15px;
+    font-weight: bold;
+    min-width: 84px;
+    min-height: 42px;
+}
+#periodBtn[state="active"] {
+    background-color: %(border)s;
+    color: %(strong)s;
+}
+#legendSwatch {
+    min-width: 18px;
+    max-width: 18px;
+    min-height: 2px;
+    max-height: 2px;
+    background-color: %(chart_line)s;
+}
+#legendSwatch[state="target"] {
+    background-color: transparent;
+    border-top: 2px dashed %(muted)s;
+    max-height: 0px;
+    min-height: 0px;
+}
+#legendSwatch[state="heat"] {
+    background-color: %(chart_heat)s;
+    min-height: 10px;
+    max-height: 10px;
 }
 #heatingMessage {
     color: %(muted)s;

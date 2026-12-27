@@ -177,6 +177,8 @@ On a Pi 4 with at least 2 GB of RAM and 9 GB free on the SD card, `pi-system.sh`
 
 The screen follows Home Assistant's areas: first the rooms, then, by tapping a room's name, its radiators one by one (devices without an area are under *Autres*, and a home with a single room opens on its radiators directly). A room's −/+ and mode buttons apply to all its radiators at once (when their targets differ, the range is shown and the first tap brings them together: + to the highest, − to the lowest). Each radiator has its room temperature, a −/+ target, and a mode button: *Manuel* holds the target you set, *Programme* follows the valve's own schedule, *Arrêt* closes it. Taps are sent as one command once you stop tapping. Left alone for two minutes, the screen returns to the departures.
 
+The chart button in the header shows the history over 24 hours or 7 days: measured temperature, target, and when it was heating, with the total heating time. It has one chart per room, or per radiator when opened from a room; tap a chart to read a given moment. The data is what Home Assistant recorded, so it goes back a week at most.
+
 Schedules, automations and anything beyond these three controls are done in Home Assistant's own interface.
 
 ### History and statistics

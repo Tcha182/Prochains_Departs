@@ -126,8 +126,8 @@ class FavouriteGroup(QFrame):
         self._departures = None
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 6)
-        layout.setSpacing(3)
+        layout.setContentsMargins(12, 10, 12, 8)
+        layout.setSpacing(6)
 
         header = QHBoxLayout()
         header.setSpacing(10)
