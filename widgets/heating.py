@@ -14,20 +14,16 @@ import ha
 from models import Radiator
 from styles import Icons, set_state
 from widgets.common import (
-    make_header, make_icon_button, make_scroll_list, make_status_bar,
+    format_temp, make_header, make_icon_button, make_scroll_list, make_status_bar,
     set_status_text,
 )
+from widgets.history import HistoryView
 
 
 # Modes offered on the card, in tap order. "auto" is the valve following
 # its own weekly programme; "heat" holds the temperature set here.
 MODE_CYCLE = ("heat", "auto", "off")
 MODE_LABELS = {"heat": "Manuel", "auto": "Programme", "off": "Arrêt"}
-
-
-def format_temp(value: float) -> str:
-    """21.5 -> "21,5" (French decimal comma)."""
-    return f"{value:.1f}".replace(".", ",")
 
 
 # Devices not placed in a Home Assistant area.
@@ -416,9 +412,11 @@ class HeatingScreen(QWidget):
     refresh_requested = pyqtSignal()
     temperature_requested = pyqtSignal(str, float)
     mode_requested = pyqtSignal(str, str, object)
+    history_requested = pyqtSignal(object, int)  # {name: [entity_id]}, hours
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._showing_history = False
         self.cards = {}  # {entity_id: RadiatorCard}, in display order
         self.room_cards = {}  # {room: RoomCard}, in display order
         self._groups = []  # [(room, [Radiator])]
@@ -431,8 +429,11 @@ class HeatingScreen(QWidget):
         layout.setSpacing(0)
 
         h_layout, self.title_label = make_header("Chauffage", self._on_back, layout)
+        self.history_btn = make_icon_button(
+            Icons.CHART, "headerBtn", 26, self._open_history)
+        h_layout.addWidget(self.history_btn)
         h_layout.addWidget(make_icon_button(
-            Icons.REFRESH, "headerBtn", 26, self.refresh_requested.emit))
+            Icons.REFRESH, "headerBtn", 26, self._on_refresh))
 
         # Shown instead of the cards while there is nothing to control yet.
         self.message_label = QLabel("")
@@ -445,6 +446,10 @@ class HeatingScreen(QWidget):
         self.rooms_scroll.hide()
         self.scroll, self.scroll_layout = make_scroll_list(layout, 6, 6)
         self.scroll.hide()
+        self.history = HistoryView()
+        self.history.requested.connect(self.history_requested)
+        self.history.hide()
+        layout.addWidget(self.history, stretch=1)
 
         _bar, self.status_label = make_status_bar(layout)
 
@@ -453,6 +458,7 @@ class HeatingScreen(QWidget):
     def show_loading(self):
         """Called when the screen opens, before the first answer."""
         self._room = None
+        self._showing_history = False
         if self.cards:
             self._apply_view()
         else:
@@ -506,8 +512,11 @@ class HeatingScreen(QWidget):
         self._clear_cards()
         self._clear_rooms()
         self._room = None
+        self._showing_history = False
         self.title_label.setText("Chauffage")
         self.message_label.setText(text)
+        self.history.hide()
+        self.history_btn.hide()
         self.scroll.hide()
         self.rooms_scroll.hide()
         self.message_label.show()
@@ -548,9 +557,18 @@ class HeatingScreen(QWidget):
         self._apply_view()
 
     def _apply_view(self):
-        """Show the list of rooms, or the cards of the current room."""
+        """Show the list of rooms, or the cards of the current room, or the
+        history of either."""
         self.message_label.hide()
+        self.history.setVisible(self._showing_history)
+        self.history_btn.setVisible(not self._showing_history)
         single = len(self._groups) == 1
+        if self._showing_history:
+            self.title_label.setText(
+                f"Historique · {self._room}" if self._room else "Historique")
+            self.scroll.hide()
+            self.rooms_scroll.hide()
+            return
         if self._room is None and not single:
             self.title_label.setText("Chauffage")
             # Radiators may have been changed one by one in the meantime.
@@ -571,8 +589,32 @@ class HeatingScreen(QWidget):
         self.scroll.verticalScrollBar().setValue(0)
         self._apply_view()
 
+    def _open_history(self):
+        """A chart per radiator in a room, else a chart per room."""
+        if self._room is not None or len(self._groups) == 1:
+            room = self._room or self._groups[0][0]
+            subjects = {}
+            for r in dict(self._groups)[room]:
+                # Two radiators may have been given the same name
+                name = r.name if r.name not in subjects else f"{r.name} ({r.entity_id})"
+                subjects[name] = [r.entity_id]
+        else:
+            subjects = {room: [r.entity_id for r in members]
+                        for room, members in self._groups}
+        self._showing_history = True
+        self._apply_view()
+        self.history.open(subjects)
+
+    def _on_refresh(self):
+        self.refresh_requested.emit()
+        if self._showing_history:
+            self.history.reload()
+
     def _on_back(self):
-        if self._room is not None and len(self._groups) > 1:
+        if self._showing_history:
+            self._showing_history = False
+            self._apply_view()
+        elif self._room is not None and len(self._groups) > 1:
             self._room = None
             self._apply_view()
         else:

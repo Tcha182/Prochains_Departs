@@ -158,6 +158,7 @@ class MainWindow(QMainWindow):
         self.heating.temperature_requested.connect(
             lambda entity_id, target: self._send_heating(entity_id, None, target))
         self.heating.mode_requested.connect(self._send_heating)
+        self.heating.history_requested.connect(self._fetch_heating_history)
 
         for screen in (self.home, self.search, self.settings_screen, self.heating):
             self.stack.addWidget(screen)
@@ -365,6 +366,16 @@ class MainWindow(QMainWindow):
             self.heating.show_error(status, str(error))
         else:
             self.heating.show_radiators(radiators)
+
+    def _fetch_heating_history(self, subjects: dict, hours: int):
+        def done(history, error):
+            if error:
+                log.warning("heating history: %s", error)
+                self.heating.history.show_error(subjects, hours, "Historique indisponible")
+            else:
+                self.heating.history.show_history(subjects, hours, history)
+
+        self.tasks.run(partial(ha.fetch_histories, subjects, hours), done)
 
     def _send_heating(self, entity_id: str, mode, temperature):
         def done(_result, error):

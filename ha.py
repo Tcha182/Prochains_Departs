@@ -18,11 +18,12 @@ import os
 import socket
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import requests
 from dotenv import load_dotenv
 
-from models import Radiator, UserError, write_atomic
+from models import HeatingPoint, Radiator, UserError, write_atomic
 
 log = logging.getLogger("departs.ha")
 
@@ -82,7 +83,7 @@ def _http(method: str, path: str, token: str = "", **kwargs):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     try:
         return requests.request(method, HA_URL + path, headers=headers,
-                                timeout=REQUEST_TIMEOUT, **kwargs)
+                                **{"timeout": REQUEST_TIMEOUT, **kwargs})
     except requests.RequestException as e:
         raise HAError(UNREACHABLE, type(e).__name__) from e
 
@@ -325,3 +326,86 @@ def send_command(entity_id: str, mode: str = None, temperature: float = None) ->
         set_hvac_mode(entity_id, mode)
     if temperature is not None:
         set_temperature(entity_id, temperature)
+
+
+# ─── History ─────────────────────────────────────────────────────────────────
+
+HISTORY_TIMEOUT = (3, 30)  # a week of history takes Home Assistant a while
+
+
+def fetch_history(entity_ids: list, hours: int) -> dict:
+    """{entity_id: [HeatingPoint]} over the last hours, from what Home
+    Assistant recorded (a week, see pi-system.sh)."""
+    start = datetime.now(timezone.utc) - timedelta(hours=hours)
+    resp = _api("GET", f"/api/history/period/{start.strftime('%Y-%m-%dT%H:%M:%S')}Z",
+                params={"filter_entity_id": ",".join(entity_ids),
+                        "end_time": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
+                timeout=HISTORY_TIMEOUT)
+    history = {}
+    for states in _json(resp):
+        if states:
+            history[states[0].get("entity_id")] = parse_history(states, start.timestamp())
+    return history
+
+
+def parse_history(states: list, start: float) -> list:
+    points = []
+    for state in states:
+        attrs = state.get("attributes") or {}
+        mode = state.get("state")
+        try:
+            when = datetime.fromisoformat(
+                state["last_updated"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError, AttributeError):
+            continue
+        available = mode not in ("unavailable", "unknown", None)
+        point = HeatingPoint(
+            time=max(when, start),  # the first one may be from before
+            temperature=_number(attrs.get("current_temperature")) if available else None,
+            target=_number(attrs.get("temperature")) if available and mode != "off" else None,
+            heating=available and mode != "off" and attrs.get("hvac_action") == "heating")
+        last = points[-1] if points else None
+        # Many updates only touch attributes that aren't shown
+        if last is None or (point.temperature, point.target, point.heating) != (
+                last.temperature, last.target, last.heating):
+            points.append(point)
+    return points
+
+
+def combine_history(histories: list) -> list:
+    """A room's history from its radiators': their mean temperature, their
+    target when they share one, and whether any was heating."""
+    if len(histories) == 1:
+        return histories[0]
+    changes = sorted(((point.time, i, point) for i, points in enumerate(histories)
+                      for point in points), key=lambda change: change[:2])
+    current, combined = {}, []
+    for when, i, point in changes:
+        current[i] = point
+        temps = [p.temperature for p in current.values() if p.temperature is not None]
+        targets = {p.target for p in current.values() if p.target is not None}
+        merged = HeatingPoint(
+            time=when,
+            temperature=sum(temps) / len(temps) if temps else None,
+            target=targets.pop() if len(targets) == 1 else None,
+            heating=any(p.heating for p in current.values()))
+        if combined and combined[-1].time == when:
+            combined[-1] = merged
+        else:
+            combined.append(merged)
+    return combined
+
+
+def heating_seconds(points: list, end: float) -> float:
+    """How long it was heating, up to `end`."""
+    ends = [p.time for p in points[1:]] + [end]
+    return sum(until - p.time for p, until in zip(points, ends) if p.heating)
+
+
+def fetch_histories(subjects: dict, hours: int) -> dict:
+    """{name: [HeatingPoint]} for {name: [entity_id, ...]}."""
+    ids = [entity_id for members in subjects.values() for entity_id in members]
+    history = fetch_history(ids, hours)
+    return {name: combine_history([history[i] for i in members if history.get(i)])
+            for name, members in subjects.items()
+            if any(history.get(i) for i in members)}

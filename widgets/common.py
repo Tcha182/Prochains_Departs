@@ -103,6 +103,11 @@ def make_placeholder(text: str) -> QLabel:
     return label
 
 
+def format_temp(value: float) -> str:
+    """21.5 -> "21,5" (French decimal comma)."""
+    return f"{value:.1f}".replace(".", ",")
+
+
 def set_status_text(label: QLabel, text: str, error: bool = False):
     """Errors must stand out from the dim routine status text."""
     label.setText(text)
